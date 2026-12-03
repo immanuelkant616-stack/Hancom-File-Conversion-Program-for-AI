@@ -79,3 +79,77 @@ def _clay_png(width, height, color, outline, radius):
             + _png_chunk(b"IHDR", pack(">2I5B", width, height, 8, 6, 0, 0, 0))
             + _png_chunk(b"IDAT", zlib.compress(scanlines, 4))
             + _png_chunk(b"IEND", b""))
+
+
+def card_photo(master, width, height, fill, *, border=None, radius=14, shadow=0, border_width=1.0):
+    """Return a crisp rounded card: anti-aliased edge, optional hairline border and soft shadow.
+
+    The card face is inset by `shadow` pixels on the sides (more below) so the shadow fits.
+    """
+    width, height = int(width), int(height)
+    if width < 1 or height < 1:
+        raise ValueError("Surface dimensions must be positive.")
+
+    def rgb(value):
+        return tuple((channel + 128) // 257 for channel in master.winfo_rgb(value))
+
+    png = _card_png(width, height, rgb(fill), rgb(border) if border else None, float(radius),
+                    int(shadow), float(border_width))
+    return tk.PhotoImage(master=master, data=b64encode(png), format="png")
+
+
+def card_face(width, height, shadow):
+    """(left, top, right, bottom) of the card face inside a card_photo of this size."""
+    return shadow, max(0, shadow // 2), width - shadow, height - shadow - shadow // 2
+
+
+SHADOW_RGB = (24, 32, 56)
+
+
+@lru_cache(maxsize=96)
+def _card_png(width, height, fill, border, radius, shadow, border_width):
+    left, top, right, bottom = card_face(width, height, shadow)
+    center_x, center_y = (left + right) / 2, (top + bottom) / 2
+    half_width, half_height = (right - left) / 2, (bottom - top) / 2
+    radius = max(0.0, min(radius, half_width, half_height))
+    drop = shadow * 0.35
+    stride = width * 4 + 1
+    scanlines = bytearray(stride * height)
+
+    def pixel(qx, qy, sy):
+        distance = _distance(qx, qy, radius)
+        cover = max(0.0, min(1.0, 0.5 - distance))
+        color = fill
+        if border is not None and cover > 0:
+            band = max(0.0, min(1.0, distance + border_width + 0.5))
+            if band > 0:
+                color = tuple(f + (b - f) * band for f, b in zip(fill, border))
+        alpha = cover
+        if shadow and cover < 1:
+            reach = max(0.0, _distance(qx, sy, radius))
+            strength = 0.13 * max(0.0, 1 - reach / shadow) ** 2
+            if strength > 0:
+                out = cover + strength * (1 - cover)
+                color = tuple((c * cover + s * strength * (1 - cover)) / out for c, s in zip(color, SHADOW_RGB))
+                alpha = out
+        return bytes(_byte(channel) for channel in color) + bytes((_byte(alpha * 255),))
+
+    edge = int(radius + shadow + 3)
+    columns = [abs(x + 0.5 - center_x) - half_width + radius for x in range(width)]
+    near = [x for x in range(width) if x < left + edge or x >= right - edge]
+    middle = [x for x in range(width) if left + edge <= x < right - edge]
+    for y in range(height):
+        py = y + 0.5
+        qy = abs(py - center_y) - half_height + radius
+        sy = abs(py - center_y - drop) - half_height + radius
+        row = y * stride + 1
+        for x in near:
+            scanlines[row + x * 4:row + x * 4 + 4] = pixel(columns[x], qy, sy)
+        if middle:
+            value = pixel(min(0.0, columns[middle[0]]), qy, sy)
+            start, end = middle[0], middle[-1] + 1
+            scanlines[row + start * 4:row + end * 4] = value * (end - start)
+    return (b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", pack(">2I5B", width, height, 8, 6, 0, 0, 0))
+            + _png_chunk(b"IDAT", zlib.compress(scanlines, 4))
+            + _png_chunk(b"IEND", b""))

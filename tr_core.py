@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
@@ -263,7 +264,15 @@ class Document:
         return cls(ET.parse(path).getroot(), project)
 
     def parent(self, target):
-        return next((parent for parent in self.root.iter() if target in parent), None)
+        # A child-to-parent map, checked before use and rebuilt when an edit moved things:
+        # a full tree scan per lookup is too slow for long documents.
+        cache = getattr(self, "_parent_cache", None)
+        if cache is not None:
+            parent = cache.get(target)
+            if parent is not None and any(child is target for child in parent):
+                return parent
+        self._parent_cache = {child: parent for parent in self.root.iter() for child in parent}
+        return self._parent_cache.get(target)
 
     def get(self, label, category):
         if not isinstance(label, str):
@@ -817,13 +826,15 @@ def export_project(source, project, *, pdf_origin=None):
         write_ai_document(staged / AI_DOCUMENT, document, project_id)
         from tr_text import write_text_document
         write_text_document(staged / TEXT_DOCUMENT, document.root)
+        from tr_manuscript import write_manuscript
+        write_manuscript(staged, Document.read(xml, project), project_id, source.name)
         if project.is_dir() and not any(project.iterdir()):
             project.rmdir()
         staged.rename(project)
     status = f"{len(document.ids)}개 문서 요소를 찾았습니다."
     if document.directives:
         status += f" 문서 안의 [[ ]] 지시 {len(document.directives)}개를 AI용.md에 정리했습니다."
-    return status + " AI용.md를 첨부하세요."
+    return status + " 원고.md(또는 AI용.md)를 AI에게 첨부하세요."
 
 
 def preview_line_layout(document, pdf):
@@ -837,10 +848,11 @@ def preview_line_layout(document, pdf):
 
 def operation_handlers():
     from tr_layout import LAYOUT_FIELDS, apply_layout
+    from tr_mdops import MD_FIELDS, apply_md
     from tr_objects import OBJECT_FIELDS, apply_object
 
     return ((TEXT_FIELDS, lambda document, edit: document.text_edit(edit)),
-            (LAYOUT_FIELDS, apply_layout), (OBJECT_FIELDS, apply_object))
+            (LAYOUT_FIELDS, apply_layout), (OBJECT_FIELDS, apply_object), (MD_FIELDS, apply_md))
 
 
 def apply_operation(document, operation, groups=None):
@@ -1127,7 +1139,29 @@ def apply_project(project, edits, output, *, pdf=None, strict=False):
         publish_file(staged, output)
         if pdf is not None:
             publish_file(stage_pdf, pdf)
+    note = page_change_note(project, pdf)
+    if note:
+        report.warnings.append(note)
     return report
+
+
+def page_change_note(project, pdf):
+    """A warning when the edited file's page count differs from the original's 원본보기.pdf."""
+    original = Path(project) / PREVIEW
+    if pdf is None or not original.is_file() or not Path(pdf).is_file():
+        return None
+    try:
+        from tr_pdf import load_pymupdf
+        pymupdf = load_pymupdf()
+        with pymupdf.open(original) as before, pymupdf.open(pdf) as after:
+            old, new = before.page_count, after.page_count
+    except (ImportError, RuntimeError, OSError, ValueError):
+        return None
+    if old == new:
+        return None
+    change = "늘었습니다" if new > old else "줄었습니다"
+    return (f"쪽 수가 원본 {old}쪽에서 {new}쪽으로 {change}. 글이 늘거나 줄어 뒤쪽 내용이 밀리거나 당겨졌을 수 있으니 "
+            "편집본의 쪽 배치를 확인하세요.")
 
 
 def publish_file(source, destination):
@@ -1138,23 +1172,61 @@ def publish_file(source, destination):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="한컴 HWP/HWPX와 AI 편집 JSON을 연결합니다.")
+    parser = argparse.ArgumentParser(description="한컴 HWP/HWPX와 AI 편집(원고.md 또는 JSON)을 연결합니다.")
     subparsers = parser.add_subparsers(dest="command", required=True)
-    export = subparsers.add_parser("export")
+    export = subparsers.add_parser("export", help="한글 문서를 프로젝트로 내보냅니다(원고.md·AI용.md·양식프로필.json).")
     export.add_argument("source", type=Path)
     export.add_argument("project", type=Path)
-    apply = subparsers.add_parser("apply")
+    manuscript = subparsers.add_parser("manuscript", help="기존 프로젝트에 원고.md와 양식프로필.json을 만듭니다.")
+    manuscript.add_argument("project", type=Path)
+    compile_ = subparsers.add_parser("compile", help="고친 원고.md를 편집 JSON으로 바꿔 저장만 합니다.")
+    compile_.add_argument("project", type=Path)
+    compile_.add_argument("manuscript", type=Path)
+    compile_.add_argument("output", type=Path)
+    compile_.add_argument("--allow-delete", action="store_true", help="원고에서 많이 빠진 문단도 지웁니다.")
+    apply = subparsers.add_parser("apply", help="고친 원고.md 또는 편집 JSON을 원본에 적용해 새 파일로 저장합니다.")
     apply.add_argument("project", type=Path)
     apply.add_argument("edits", type=Path)
     apply.add_argument("output", type=Path)
     apply.add_argument("--pdf", type=Path)
     apply.add_argument("--strict", action="store_true", help="명령 하나라도 실패하면 저장하지 않습니다.")
+    apply.add_argument("--allow-delete", action="store_true", help="원고에서 많이 빠진 문단도 지웁니다.")
     args = parser.parse_args()
     try:
         if args.command == "export":
             print(export_project(args.source, args.project))
             return 0
-        report = apply_project(args.project, args.edits, args.output, pdf=args.pdf, strict=args.strict)
+        if args.command == "manuscript":
+            from tr_manuscript import ensure_manuscript
+            print(ensure_manuscript(args.project.resolve(strict=True)))
+            return 0
+        edits, lines = args.edits if args.command == "apply" else args.manuscript, []
+        text = None
+        if edits.suffix.lower() in (".md", ".markdown", ".txt") or args.command == "compile":
+            from tr_manuscript import looks_like_manuscript, read_text
+            text = read_text(edits)
+            if not looks_like_manuscript(text):
+                if args.command == "compile":
+                    raise ValueError("TR 원고(원고.md)가 아닙니다.")
+                text = None
+        if text is not None:
+            from tr_manuscript import compile_for_project
+            from tr_mdcompile import report_lines
+            request, comparison = compile_for_project(args.project.resolve(strict=True), text,
+                                                      allow_large_delete=args.allow_delete)
+            lines = report_lines(comparison)
+            target = (args.output if args.command == "compile"
+                      else args.project / LOCAL / "received" / f"{time.time_ns()}" / "편집.json")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            write_json(target, request)
+            for line in lines:
+                print(line)
+            if args.command == "compile":
+                print(f"편집 JSON {len(request['operations'])}건 · {target}")
+                return 0
+            edits = target
+        report = apply_project(args.project, edits, args.output, pdf=args.pdf, strict=args.strict)
+        report.warnings[:0] = lines
     except (OSError, ValueError, RuntimeError, ET.ParseError) as error:
         print(str(error), file=sys.stderr)
         return 1

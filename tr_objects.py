@@ -19,7 +19,7 @@ OBJECT_FIELDS = {
                                            "font", "size_pt", "color", "bold", "col_align", "stripe_background",
                                            "padding_mm", "line_spacing_percent", "markup"}),
     "insert_line_numbers": ({"target", "lines"}, {"start", "every", "size_pt", "color", "font", "gap_mm",
-                                                  "width_mm", "pitch_pt", "shift_pt", "side", "id"}),
+                                                  "width_mm", "pitch_pt", "heights_pt", "shift_pt", "side", "id"}),
     "delete_object": ({"target"}, set()),
     "replace_image": ({"target", "asset"}, set()),
     "insert_image": ({"target", "asset"}, {"width_mm", "height_mm", "position", "id"}),
@@ -442,7 +442,7 @@ def line_pitch(doc, paragraph, *, pitch=None):
         (item for item in shapes.findall("PARASHAPE") if item.get("Id") == paragraph.get("ParaShape", "0")), None)
     margin = None if shape is None else shape.find("PARAMARGIN")
     if margin is not None and margin.get("LineSpacingType", "Percent") != "Percent":
-        raise ValueError("이 문단은 줄 간격이 비율(%)이 아니므로 pitch_pt(줄 사이 거리)를 지정하세요.")
+        raise ValueError("이 문단은 줄 간격이 비율(%)이 아니므로 pitch_pt 또는 heights_pt를 지정하세요.")
     spacing = int(margin.get("LineSpacing", "160")) if margin is not None else 160
     return height, round(height * spacing / 100)
 
@@ -468,9 +468,17 @@ def _insert_line_numbers(doc, operation):
     side = operation.get("side", "left")
     if side not in ("left", "right"):
         raise ValueError("side는 left 또는 right여야 합니다.")
+    heights = None
+    if "heights_pt" in operation:
+        values = operation["heights_pt"]
+        if not isinstance(values, list) or len(values) != count:
+            raise ValueError("heights_pt는 lines와 같은 개수의 숫자 배열이어야 합니다.")
+        heights = [round(_positive(value, "heights_pt", 1, 200) * 100) for value in values]
     pitch_override = (round(_positive(operation["pitch_pt"], "pitch_pt", 1, 200) * 100)
                       if "pitch_pt" in operation else None)
-    font_height, pitch = line_pitch(doc, anchor, pitch=pitch_override)
+    font_height, pitch = line_pitch(doc, anchor, pitch=heights[0] if heights else pitch_override)
+    if heights is None:
+        heights = [pitch] * count
     # Centre the small digits on the passage glyphs. Hangul sets each line's text at the top of
     # its line box; measured on Hangul 2018 PDFs the glyph middles line up when the number
     # column starts 0.32 x (passage size - number size) below the first line's top.
@@ -481,7 +489,7 @@ def _insert_line_numbers(doc, operation):
     blank = _table_border(doc.root, "none")
     table = ET.Element("TABLE", BorderFill=blank, CellSpacing="0", ColCount="1", PageBreak="None",
                        RepeatHeader="false", RowCount=str(count))
-    _new_shape(doc, table, "Table", width, count * pitch)
+    _new_shape(doc, table, "Table", width, sum(heights))
     shape = table.find("SHAPEOBJECT")
     shape.set("TextWrap", "InFrontOfText")
     shape.set("TextFlow", "BothSides")
@@ -501,7 +509,7 @@ def _insert_line_numbers(doc, operation):
         number = start + index
         row = ET.SubElement(table, "ROW")
         cell = ET.SubElement(row, "CELL", BorderFill=blank, ColAddr="0", ColSpan="1", Dirty="false",
-                             Editable="false", HasMargin="true", Header="false", Height=str(pitch),
+                             Editable="false", HasMargin="true", Header="false", Height=str(heights[index]),
                              Protect="false", RowAddr=str(index), RowSpan="1", Width=str(width))
         ET.SubElement(cell, "CELLMARGIN", _ZERO_MARGIN)
         plist = ET.SubElement(cell, "PARALIST", LineWrap="Break", LinkListID="0", LinkListIDNext="0",

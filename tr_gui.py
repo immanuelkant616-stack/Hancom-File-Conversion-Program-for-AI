@@ -1,183 +1,382 @@
-"""Windows desktop workflow for importing and exporting TR files."""
+"""Windows desktop workflow for importing and exporting TR files.
+
+Three steps across the top: ① drop the original (HWP·HWPX·PDF), ② hand the AI the
+manuscript TR made (원고.md, or AI용.md for the JSON route), ③ drop what the AI returned.
+Below: the edited Hangul file, all Hangul results of the batch, and the activity log.
+"""
 
 import os
 import queue
+import re
 import threading
 import tkinter as tk
 import traceback
 from collections import deque
 from datetime import datetime
 from pathlib import Path
-from tkinter import filedialog, font, ttk
+from tkinter import filedialog, font, messagebox, ttk
 
 from tr_batch import save_copy, write_bundle
-from tr_core import AI_DOCUMENT, FORMATS
+from tr_core import AI_DOCUMENT, FORMATS, TEXT_DOCUMENT
 from tr_drag import DropReceiver, drag_file
 from tr_history import show_project_history
+from tr_manuscript import MANUSCRIPT, LargeDeletion
 from tr_results import ResultPanel
-from tr_surface import clay_photo
+from tr_surface import card_face, card_photo
 from tr_workflow import (EDIT_TYPES, IMAGE_TYPES, add_images, candidate_paths, export_dropped, finish_edit,
-                         pdf_conversion, prepare_edit, project_metadata, project_outputs, projects_folder,
-                         text_document, windows_filename)
+                         manuscript_document, pdf_conversion, prepare_edit, project_metadata, project_outputs,
+                         projects_folder, text_document, windows_filename)
 
 
-BACKGROUND = "#ECE4F0"
-PAPER = "#F8F0FA"
-WHITE = "#FFFAFE"
-TEXT = "#34263F"
-MUTED = "#64516E"
-LAVENDER = "#EBDCF4"
-BORDER = "#D3C0DC"
-CARD_OUTLINE = "#8D71A6"
-ACCENT = "#7753A9"
-ACCENT_DARK = "#543480"
-ERROR = "#9B3353"
-SUCCESS = "#2B6A54"
+BACKGROUND = "#F2F3F7"
+SURFACE = "#FFFFFF"
+SUNKEN = "#F5F6FA"
+BORDER = "#E0E3EA"
+TEXT = "#1B2130"
+MUTED = "#667085"
+FAINT = "#A0A7B8"
+ACCENT = "#4256D6"
+ACCENT_DARK = "#2F3FAF"
+ACCENT_SOFT = "#ECEFFD"
+HOVER = "#E6E9F1"
+SUCCESS = "#1E7A56"
+ERROR = "#C03A3A"
+WARNING = "#B25E09"
+SHADOW = 7
+THUMB = ("#CDD2DD", "#B4BBCB", "#98A1B5")     # scrollbar thumb: resting, hover, pressed
 
-DEFAULT_WIDTH = 1180
-DEFAULT_HEIGHT = 760
-MIN_WIDTH = 950
+DEFAULT_WIDTH = 1200
+DEFAULT_HEIGHT = 820
+MIN_WIDTH = 980
 RESULT_COLORS = {
-    "background": BACKGROUND, "paper": PAPER, "white": WHITE, "text": TEXT, "muted": MUTED,
-    "lavender": LAVENDER, "border": BORDER, "accent": ACCENT, "accent_dark": ACCENT_DARK,
+    "background": BACKGROUND, "paper": SURFACE, "white": SUNKEN, "text": TEXT, "muted": MUTED,
+    "lavender": ACCENT_SOFT, "border": BORDER, "accent": ACCENT, "accent_dark": ACCENT_DARK,
 }
-CARD_COLORS = {
-    "source": "#F4E4F0",
-    "markdown": "#EEE1F7",
-    "json": "#E9E5F8",
-    "result": "#F2E6F6",
-}
-# The small '텍스트 파일' button inside the md card: a cool blue so it reads apart from the card.
-EXTRA_FILL = "#E2E8FA"
-EXTRA_HOVER = "#D2DCF7"
-EXTRA_OUTLINE = "#8F9DD0"
-EXTRA_TEXT = "#3B4A86"
+MARKDOWN_TABS = (
+    (MANUSCRIPT, "원고.md", "AI에게 첨부하고, 고쳐 돌려받은 원고를 ③에 놓으세요."),
+    (AI_DOCUMENT, "AI용.md", "편집 JSON 방식: AI가 편집 명령(JSON)을 돌려줍니다."),
+    (TEXT_DOCUMENT, "텍스트.md", "서식 없이 글만 읽을 때 쓰는 파일입니다."),
+)
+AI_REQUEST = (
+    "첨부한 「원고.md」는 한글 문서를 TR 원고 형식으로 옮긴 것입니다. 파일 맨 위 안내를 지키면서 아래 요청대로 고쳐 주세요. "
+    "줄 끝의 {#…} 표지는 지우거나 바꾸지 말고, 새로 넣는 문단에는 모양이 같아야 할 문단의 표지를 {+…}로 붙여 주세요. "
+    "다 고친 뒤에는 맨 위 안내와 「TR 원고 끝」 줄까지 포함한 원고 전체를, 고치지 않은 부분도 줄이지 말고 .md 파일로 돌려주세요.\n\n"
+    "[요청]\n"
+)
+KEPT_SUFFIXES = FORMATS | {".md", ".json", ".pdf", ".zip"}
 
 
 def screen_fonts(root):
     families = set(font.families(root))
-    family = next((name for name in ("Pretendard", "Noto Sans KR", "나눔고딕", "맑은 고딕")
+    family = next((name for name in ("Pretendard", "Noto Sans KR", "맑은 고딕", "나눔고딕")
                    if name in families), font.nametofont("TkDefaultFont", root=root).actual("family"))
     semibold = "Pretendard SemiBold" if family == "Pretendard" and "Pretendard SemiBold" in families else None
     roles = {
-        "heading": (22, True), "card": (11, True), "label": (10, True),
-        "body": (10, False), "hint": (9, False), "mark": (14, True),
+        "heading": (17, True), "card": (12, True), "label": (10, True), "body": (10, False),
+        "hint": (9, False), "mark": (12, True), "step": (9, True),
     }
     return {role: font.Font(root, family=semibold if strong and semibold else family, size=size,
                             weight="bold" if strong and not semibold else "normal")
             for role, (size, strong) in roles.items()}
 
 
-def rounded(canvas, x0, y0, x1, y1, radius, **options):
-    r = radius
-    points = (x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1,
-              x1 - r, y1, x0 + r, y1, x0, y1, x0, y1 - r, x0, y0 + r, x0, y0)
-    return canvas.create_polygon(points, smooth=True, splinesteps=20, **options)
+def setup_styles(root):
+    """One quiet ttk look for every window of TR: slim scrollbars, borderless lists."""
+    style = ttk.Style(root)
+    style.theme_use("clam")
+    thumb, thumb_hover, thumb_pressed = THUMB
+    for orient, sticky in (("Vertical", "ns"), ("Horizontal", "ew")):
+        style.layout(f"{orient}.TScrollbar", [(f"{orient}.Scrollbar.trough", {"sticky": sticky, "children": [
+            (f"{orient}.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"})]})])
+    for name, trough in (("TScrollbar", SUNKEN), ("TR.Vertical.TScrollbar", SURFACE)):
+        style.configure(name, troughcolor=trough, background=thumb, bordercolor=trough, lightcolor=thumb,
+                        darkcolor=thumb, gripsize=0, arrowsize=8, relief="flat")
+        style.map(name, background=[("pressed", thumb_pressed), ("active", thumb_hover)],
+                  lightcolor=[("pressed", thumb_pressed), ("active", thumb_hover)],
+                  darkcolor=[("pressed", thumb_pressed), ("active", thumb_hover)])
+    # Nothing to scroll: the same scrollbar with its thumb painted in the trough colour.
+    for name, trough in (("TRIdle.Vertical.TScrollbar", SUNKEN), ("TRIdleLog.Vertical.TScrollbar", SURFACE)):
+        style.configure(name, troughcolor=trough, background=trough, bordercolor=trough, lightcolor=trough,
+                        darkcolor=trough, gripsize=0, arrowsize=8, relief="flat")
+        style.map(name, background=[], lightcolor=[], darkcolor=[])
+    style.layout("TRResults.Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
+    return style
 
 
-class FileCard(tk.Canvas):
-    def __init__(self, parent, title, kind, click, get_path, drag, *, fonts, wide=False, save=None,
-                 extra=None):
-        title_line = fonts["card"].metrics("linespace")
-        height = max(84, 3 * title_line + 21) if wide else max(153, 101 + 4 * title_line)
-        super().__init__(parent, background=BACKGROUND, width=165, height=height,
-                         highlightthickness=0, borderwidth=0, takefocus=True)
-        self.title = title
-        self.save = save             # wide card: a second button that saves the file elsewhere
-        self.save_area = None
-        # Small card: a corner button for a second file, (label, get_path, click, drag).
-        self.extra = extra
-        self.extra_area = None
-        self.extra_hover = False
-        self.press_extra = False
-        self.open_label = "편집본 열기"
-        self.kind = kind
-        self.click = click
-        self.get_path = get_path
-        self.drag = drag
-        self.wide = wide
-        self.detail = ""
-        self.hint = ""
+def restyle_history(window):
+    """The history window keeps its layout; only its list and scrollbar take the new look."""
+    style = ttk.Style(window)
+    thumb, thumb_hover, thumb_pressed = THUMB
+    style.configure("TRHistory.Vertical.TScrollbar", background=thumb, lightcolor=thumb, darkcolor=thumb,
+                    troughcolor=SUNKEN, bordercolor=SUNKEN, arrowsize=8, gripsize=0)
+    style.map("TRHistory.Vertical.TScrollbar", background=[("pressed", thumb_pressed), ("active", thumb_hover)],
+              lightcolor=[("pressed", thumb_pressed), ("active", thumb_hover)],
+              darkcolor=[("pressed", thumb_pressed), ("active", thumb_hover)])
+    style.layout("TRHistory.Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
+    tint_title_bar(window)
+
+
+def quiet_scrollbar(scrollbar, idle_style):
+    """yscrollcommand that hides the thumb while everything fits (no layout change, no flicker)."""
+    busy_style = str(scrollbar.cget("style")) or "Vertical.TScrollbar"
+
+    def set_view(first, last):
+        scrollbar.set(first, last)
+        idle = float(first) <= 0.0 and float(last) >= 1.0
+        scrollbar.configure(style=idle_style if idle else busy_style)
+    return set_view
+
+
+def tint_title_bar(root, color=BACKGROUND, text=TEXT):
+    """Windows 11 paints the title bar in the window's own colour; older Windows ignore it."""
+    try:
+        import ctypes
+        root.update_idletasks()
+        window = ctypes.windll.user32.GetParent(root.winfo_id()) or root.winfo_id()
+        for attribute, value in ((35, color), (36, text)):     # DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR
+            red, green, blue = (int(value[index:index + 2], 16) for index in (1, 3, 5))
+            colorref = ctypes.c_uint(red | green << 8 | blue << 16)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(window, attribute, ctypes.byref(colorref),
+                                                      ctypes.sizeof(colorref))
+    except (AttributeError, OSError, ValueError, tk.TclError):
+        pass
+
+
+def fit_text(text_font, text, width):
+    """Shorten text to a width, keeping a recognizable file extension."""
+    if text_font.measure(text) <= width:
+        return text
+    suffix = Path(text).suffix
+    tail = "…" + (suffix if suffix.lower() in KEPT_SUFFIXES else "")
+    for length in range(len(text) - 1, 0, -1):
+        clipped = text[:length].rstrip() + tail
+        if text_font.measure(clipped) <= width:
+            return clipped
+    return tail
+
+
+def draw_icon(canvas, kind, x, y, ink, tags):
+    line = {"fill": ink, "width": 2, "capstyle": "round", "joinstyle": "round", "tags": tags}
+    if kind == "source":                        # into the tray
+        canvas.create_line(x, y - 10, x, y + 3, **line)
+        canvas.create_line(x - 5, y - 2, x, y + 3, x + 5, y - 2, **line)
+        canvas.create_line(x - 9, y + 3, x - 9, y + 9, x + 9, y + 9, x + 9, y + 3, **line)
+        return
+    # a page
+    canvas.create_line(x - 7, y + 10, x - 7, y - 10, x + 3, y - 10, x + 8, y - 5, x + 8, y + 10,
+                       x - 7, y + 10, **line)
+    canvas.create_line(x + 3, y - 10, x + 3, y - 5, x + 8, y - 5, **line)
+    if kind == "edit":                          # a pen across the page
+        canvas.create_line(x - 3, y + 6, x + 11, y - 8, fill=ink, width=3, capstyle="round", tags=tags)
+        canvas.create_line(x - 5, y + 8, x - 3, y + 6, fill=ink, width=2, tags=tags)
+    elif kind == "done":                        # a check
+        canvas.create_line(x - 3, y + 2, x, y + 5, x + 5, y - 1, **line)
+    else:                                       # lines of text
+        for offset in (-2, 2, 6):
+            canvas.create_line(x - 3, y + offset, x + 4, y + offset, fill=ink, width=1, tags=tags)
+
+
+class Surface(tk.Canvas):
+    """A canvas that paints a rounded card (hairline border, soft shadow) behind its content."""
+
+    def __init__(self, parent, *, fill=SURFACE, border=BORDER, radius=14, shadow=SHADOW, **options):
+        super().__init__(parent, background=BACKGROUND, highlightthickness=0, borderwidth=0, **options)
+        self.fill, self.border, self.radius, self.shadow = fill, border, radius, shadow
+        self.photo = None
+        self.photo_key = None
+        self.timer = None
+        self.images = {}
+        self.bind("<Configure>", self.schedule, add="+")
+        self.bind("<Destroy>", self.cancel, add="+")
+
+    def schedule(self, _event=None):
+        if self.timer is None:
+            self.timer = self.after_idle(self.paint)
+
+    def cancel(self, _event=None):
+        if self.timer is not None:
+            self.after_cancel(self.timer)
+            self.timer = None
+
+    def current_colors(self):
+        return self.fill, self.border
+
+    def paint(self):
+        self.timer = None
+        width, height = self.winfo_width(), self.winfo_height()
+        if width < 30 or height < 30:
+            return
+        fill, border = self.current_colors()
+        key = (width, height, fill, border)
+        if key != self.photo_key:
+            self.photo = card_photo(self, width, height, fill, border=border, radius=self.radius, shadow=self.shadow)
+            self.photo_key = key
+        self.delete("surface", "content")
+        self.create_image(0, 0, anchor="nw", image=self.photo, tags=("surface",))
+        self.tag_lower("surface")
+        self.draw(*card_face(width, height, self.shadow))
+
+    def draw(self, left, top, right, bottom):
+        pass
+
+    def pill(self, x0, y0, x1, y1, fill, *, border=None, radius=None, tags=("content",)):
+        width, height = max(2, round(x1 - x0)), max(2, round(y1 - y0))
+        key = (width, height, fill, border, radius)
+        image = self.images.get(key)
+        if image is None:
+            image = card_photo(self, width, height, fill, border=border,
+                               radius=height / 2 if radius is None else radius, shadow=0)
+            self.images[key] = image
+        return self.create_image(round(x0), round(y0), anchor="nw", image=image, tags=tags)
+
+    def badge(self, x, y, number, fonts, size=22):
+        self.pill(x, y, x + size, y + size, ACCENT)
+        self.create_text(x + size / 2, y + size / 2, text=str(number), font=fonts["step"], fill="#FFFFFF",
+                         tags=("content",))
+
+
+class Panel(Surface):
+    """A card holding ordinary widgets in .body."""
+
+    def __init__(self, parent, *, padding=16, expand=False, **options):
+        super().__init__(parent, **options)
+        self.padding, self.expand = padding, expand
+        self.body = tk.Frame(self, background=self.fill)
+        self.window = self.create_window(0, 0, anchor="nw", window=self.body)
+
+    def draw(self, left, top, right, bottom):
+        pad = self.padding
+        self.coords(self.window, left + pad, top + pad)
+        options = {"width": max(10, right - left - 2 * pad)}
+        if self.expand:
+            options["height"] = max(10, bottom - top - 2 * pad)
+        self.itemconfigure(self.window, **options)
+
+    def fit(self):
+        """Ask for the height the body needs (non-expanding panels)."""
+        self.body.update_idletasks()
+        left, top, right, bottom = card_face(200, 200, self.shadow)
+        self.configure(height=self.body.winfo_reqheight() + 2 * self.padding + 200 - (bottom - top))
+
+
+class DropCard(Surface):
+    """A numbered step that takes dropped files or a click."""
+
+    def __init__(self, parent, step, caption, icon, click, *, fonts):
+        super().__init__(parent, width=300, height=214, takefocus=True)
+        self.step, self.caption, self.icon, self.click, self.fonts = step, caption, icon, click, fonts
+        self.title = self.detail = self.hint = ""
+        self.ready = False
         self.enabled = False
         self.hover = False
-        self.press = None
-        self.fonts = fonts
-        self.detail_font = fonts["body"]
-        self.surface = None
-        self.surface_key = None
-        self.resize_timer = None
-        self.bind("<Configure>", self.schedule_draw)
-        self.bind("<Destroy>", self.cancel_draw)
-        self.bind("<Enter>", lambda event: self.set_hover(True))
-        self.bind("<Leave>", lambda event: self.set_hover(False))
-        self.bind("<FocusIn>", self.draw)
-        self.bind("<FocusOut>", self.draw)
-        self.bind("<ButtonPress-1>", self.mouse_down)
-        self.bind("<B1-Motion>", self.mouse_motion)
-        self.bind("<ButtonRelease-1>", self.mouse_up)
-        self.bind("<Motion>", self.mouse_move)
+        self.bind("<Enter>", lambda _event: self.set_hover(True))
+        self.bind("<Leave>", lambda _event: self.set_hover(False))
+        self.bind("<FocusIn>", self.schedule)
+        self.bind("<FocusOut>", self.schedule)
+        self.bind("<ButtonPress-1>", lambda _event: self.focus_set() if self.enabled else None)
+        self.bind("<ButtonRelease-1>", self.release)
         self.bind("<Return>", self.activate)
         self.bind("<space>", self.activate)
 
-    def schedule_draw(self, _event):
-        if self.resize_timer is None:
-            self.resize_timer = self.after_idle(self.draw_after_resize)
+    def update_card(self, title, detail, hint, enabled, *, ready=False):
+        changed = (title, detail, hint, enabled, ready) != (self.title, self.detail, self.hint, self.enabled, self.ready)
+        self.title, self.detail, self.hint, self.enabled, self.ready = title, detail, hint, enabled, ready
+        self.configure(cursor="hand2" if enabled else "arrow")
+        if changed:
+            self.schedule()
 
-    def draw_after_resize(self):
-        self.resize_timer = None
-        self.draw()
+    def set_hover(self, state):
+        self.hover = state
+        self.schedule()
 
-    def cancel_draw(self, _event):
-        if self.resize_timer is not None:
-            self.after_cancel(self.resize_timer)
-            self.resize_timer = None
+    def release(self, event):
+        if 0 <= event.x < self.winfo_width() and 0 <= event.y < self.winfo_height():
+            self.activate()
+
+    def activate(self, _event=None):
+        if self.enabled:
+            self.click()
+        return "break"
+
+    def current_colors(self):
+        active = self.enabled and (self.hover or self.focus_get() == self)
+        return SURFACE, ACCENT if active else BORDER
+
+    def draw(self, left, top, right, bottom):
+        fonts = self.fonts
+        x, y = left + 20, top + 18
+        self.badge(x, y, self.step, fonts)
+        self.create_text(x + 31, y + 11, text=self.caption, anchor="w", font=fonts["label"], fill=TEXT,
+                         tags=("content",))
+        tile = y + 40
+        self.pill(x, tile, x + 46, tile + 46, ACCENT_SOFT, radius=13)
+        draw_icon(self, self.icon, x + 23, tile + 23, ACCENT_DARK if self.enabled else FAINT, ("content",))
+        text_x = x + 62
+        width = max(60, right - text_x - 18)
+        title = self.create_text(text_x, tile - 1, text=self.title, anchor="nw", font=fonts["card"],
+                                 fill=TEXT, width=width, tags=("content",))
+        line = fonts["body"].metrics("linespace")
+        chip_top = max(self.bbox(title)[3] + 9, tile + 30)
+        detail = fit_text(fonts["body"], self.detail, width - 18)
+        chip_right = text_x + fonts["body"].measure(detail) + 18
+        self.pill(text_x, chip_top, chip_right, chip_top + line + 8, ACCENT_SOFT if self.ready else SUNKEN,
+                  border=None if self.ready else BORDER, radius=8)
+        self.create_text(text_x + 9, chip_top + (line + 8) / 2, text=detail, anchor="w", font=fonts["body"],
+                         fill=ACCENT_DARK if self.ready else MUTED, tags=("content",))
+        self.create_text(text_x, chip_top + line + 17, text=self.hint, anchor="nw", font=fonts["hint"],
+                         fill=MUTED, width=width, tags=("content",))
+
+
+class ResultCard(Surface):
+    """The edited Hangul file: open it, save a copy, or drag it out."""
+
+    def __init__(self, parent, open_result, get_path, drag, save, *, fonts):
+        super().__init__(parent, height=100, takefocus=True)
+        self.open_result, self.get_path, self.drag, self.save, self.fonts = open_result, get_path, drag, save, fonts
+        self.title = "편집된 한글 파일"
+        self.open_label = "편집본 열기"
+        self.detail = self.hint = ""
+        self.enabled = False
+        self.hover = False
+        self.press = None
+        self.save_area = None
+        self.bind("<Enter>", lambda _event: self.set_hover(True))
+        self.bind("<Leave>", lambda _event: self.set_hover(False))
+        self.bind("<ButtonPress-1>", self.mouse_down)
+        self.bind("<B1-Motion>", self.mouse_motion)
+        self.bind("<ButtonRelease-1>", self.mouse_up)
+        self.bind("<Return>", self.activate)
+        self.bind("<FocusIn>", self.schedule)
+        self.bind("<FocusOut>", self.schedule)
 
     def update_card(self, detail, hint, enabled):
         self.detail, self.hint, self.enabled = detail, hint, enabled
         self.configure(cursor="hand2" if enabled else "arrow")
-        self.draw()
+        self.schedule()
 
     def set_hover(self, state):
         self.hover = state
-        if not state:
-            self.extra_hover = False
-        self.draw()
-
-    @staticmethod
-    def inside(area, event):
-        return area is not None and area[0] <= event.x <= area[2] and area[1] <= event.y <= area[3]
-
-    def mouse_move(self, event):
-        over = self.inside(self.extra_area, event)
-        if over != self.extra_hover:
-            self.extra_hover = over
-            self.draw()
+        self.schedule()
 
     def mouse_down(self, event):
-        self.press_extra = self.inside(self.extra_area, event)
-        if self.enabled or self.press_extra:
+        if self.enabled:
             self.focus_set()
             self.press = (event.x_root, event.y_root)
 
     def mouse_motion(self, event):
-        drag = self.extra[3] if self.press_extra else self.drag
-        if self.press is None or drag is None:
+        if self.press is None or self.drag is None:
             return
         x, y = self.press
         if max(abs(event.x_root - x), abs(event.y_root - y)) < 7:
             return
         self.press = None
-        path = self.extra[1]() if self.press_extra else self.get_path()
+        path = self.get_path()
         if path is not None:
-            drag(path)
+            self.drag(path)
 
     def mouse_up(self, event):
         pressed = self.press is not None
         self.press = None
-        if pressed and self.press_extra:
-            if self.inside(self.extra_area, event):
-                self.extra[2]()
-            return
         if pressed and self.save_area is not None:
             left, top, right, bottom = self.save_area
             if left <= event.x <= right and top <= event.y <= bottom:
@@ -188,309 +387,310 @@ class FileCard(tk.Canvas):
 
     def activate(self, _event=None):
         if self.enabled:
-            self.click()
+            self.open_result()
         return "break"
 
-    def fit_detail(self, width):
-        if self.detail_font.measure(self.detail) <= width:
-            return self.detail
-        # Keep the recognizable file extension when filenames are long.
-        suffix = Path(self.detail).suffix
-        tail = "…" + (suffix if suffix.lower() in FORMATS | {".md", ".json", ".pdf"} else "")
-        for length in range(len(self.detail) - 1, 0, -1):
-            clipped = self.detail[:length].rstrip() + tail
-            if self.detail_font.measure(clipped) <= width:
-                return clipped
-        return tail
+    def current_colors(self):
+        active = self.enabled and (self.hover or self.focus_get() == self)
+        return SURFACE, ACCENT if active else BORDER
 
-    def draw(self, _event=None):
-        width, height = self.winfo_width(), self.winfo_height()
-        if width < 40 or height < 40:
-            return
-        self.delete("all")
-        focused = self.focus_get() == self
+    def draw(self, left, top, right, bottom):
+        fonts = self.fonts
         ready = self.get_path() is not None
-        active = self.hover and self.enabled
-        color = "#EBD9F5" if self.wide and ready else CARD_COLORS[self.kind]
-        outline = CARD_OUTLINE
-        if self.enabled:
-            outline = ACCENT_DARK if focused else ACCENT if active else CARD_OUTLINE
-        surface_key = (width, height, color, outline)
-        if self.surface_key != surface_key:
-            self.surface = clay_photo(self, width, height, color, outline=outline, radius=20)
-            self.surface_key = surface_key
-        self.create_image(0, 0, anchor="nw", image=self.surface)
-        if self.wide:
-            self.draw_result(width, height, ready)
-            return
-        left = 21
-        self.draw_icon(left + 15, 28, ready)
-        title = self.create_text(left, 49, anchor="nw", text=self.title, font=self.fonts["card"],
-                                 fill=TEXT, width=width - 2 * left, tags=("title",))
-        title_bottom = self.bbox(title)[3]
-        detail_line = self.detail_font.metrics("linespace")
-        detail_y = max(108, title_bottom + detail_line // 2 + 8)
-        detail = self.fit_detail(width - 2 * left - (16 if ready else 0))
-        if ready:
-            chip_width = self.detail_font.measure(detail) + 16
-            half_height = (detail_line + 9) // 2
-            rounded(self, left, detail_y - half_height, left + chip_width, detail_y + half_height,
-                    8, fill="#F8EFFC", outline="#DFCAE9")
-        self.create_text(left + (8 if ready else 0), detail_y, anchor="w", text=detail,
-                         font=self.detail_font, fill=ACCENT_DARK if ready else MUTED, tags=("detail",))
-        hint_y = detail_y + (detail_line + self.fonts["hint"].metrics("linespace")) // 2 + 6
-        self.create_text(left, hint_y, anchor="w", text=self.hint, font=self.fonts["hint"],
-                         fill=MUTED, tags=("hint",))
-        self.draw_extra(width, height)
-
-    def draw_extra(self, width, height):
-        self.extra_area = None
-        if self.extra is None or self.extra[1]() is None:
-            self.extra_hover = False
-            return
-        label = self.extra[0]
-        label_font = self.fonts["label"]
-        button_width = label_font.measure(label) + 26
-        button_height = label_font.metrics("linespace") + 10
-        right, bottom = width - 17, height - 15
-        area = (right - button_width, bottom - button_height, right, bottom)
-        rounded(self, *area, 10, fill=EXTRA_HOVER if self.extra_hover else EXTRA_FILL,
-                outline=EXTRA_TEXT if self.extra_hover else EXTRA_OUTLINE, tags=("extra",))
-        self.create_text(right - button_width / 2, bottom - button_height / 2, text=label,
-                         font=label_font, fill=EXTRA_TEXT, tags=("extra",))
-        self.extra_area = area
-
-    def draw_result(self, width, height, ready):
-        y = height // 2
-        self.draw_icon(35, y, ready)
-        title_line = self.fonts["card"].metrics("linespace")
-        text_lines = self.detail_font.metrics("linespace") + self.fonts["hint"].metrics("linespace")
-        title_y = y - (title_line + text_lines + 7) // 2
-        self.create_text(62, title_y, text=self.title, font=self.fonts["card"],
-                         fill=TEXT, anchor="nw", tags=("title",))
-        detail_y = title_y + title_line + 4
-        button_text = self.open_label
-        save_text = "한글 파일 저장"
-        open_width = self.fonts["label"].measure(button_text) + 36
-        save_width = self.fonts["label"].measure(save_text) + 36 if self.save is not None else 0
-        reserved = open_width + (save_width + 8 if save_width else 0) + 24 if ready else 24
-        self.create_text(62, detail_y, text=self.fit_detail(width - 62 - reserved),
-                         font=self.detail_font, fill=TEXT if ready else MUTED, anchor="nw", tags=("detail",))
+        middle = (top + bottom) / 2
+        x = left + 20
+        self.pill(x, middle - 23, x + 46, middle + 23, ACCENT_SOFT if ready else SUNKEN, radius=13)
+        draw_icon(self, "done" if ready else "page", x + 23, middle, ACCENT_DARK if ready else FAINT, ("content",))
         self.save_area = None
+        reserved = 24
         if ready:
-            self.create_text(62, detail_y + self.detail_font.metrics("linespace") + 3,
-                             text=self.hint, font=self.fonts["hint"], fill=MUTED, anchor="nw", tags=("hint",))
-            half_height = self.fonts["label"].metrics("linespace") // 2 + 7
-            right = width - 23
-            for text, size, primary in ((button_text, open_width, True), (save_text, save_width, False)):
-                if not size:
-                    continue
-                rounded(self, right - size, y - half_height, right, y + half_height,
-                        11, fill=WHITE if primary else "#F8EFFC", outline=CARD_OUTLINE)
-                self.create_text(right - size // 2, y, text=text, font=self.fonts["label"], fill=ACCENT_DARK)
+            label = fonts["label"]
+            height = label.metrics("linespace") + 16
+            right_edge = right - 20
+            for text, primary in ((self.open_label, True), ("한글 파일 저장", False)):
+                width = label.measure(text) + 34
+                x0 = right_edge - width
+                self.pill(x0, middle - height / 2, right_edge, middle + height / 2,
+                          ACCENT if primary else SURFACE, border=None if primary else BORDER, radius=10)
+                self.create_text((x0 + right_edge) / 2, middle, text=text, font=label,
+                                 fill="#FFFFFF" if primary else ACCENT_DARK, tags=("content",))
                 if not primary:
-                    self.save_area = (right - size, y - half_height, right, y + half_height)
-                right -= size + 8
-
-    def draw_icon(self, x, y, ready):
-        ink = ACCENT_DARK if ready else ACCENT
-        rounded(self, x - 15, y - 15, x + 15, y + 15, 10,
-                fill="#F4E7FC" if ready else "#F9EFFC", outline=BORDER)
-        if self.kind == "source":
-            self.create_line(x, y - 11, x, y + 4, fill=ink, width=2)
-            self.create_line(x - 5, y, x, y + 5, x + 5, y, fill=ink, width=2)
-            self.create_line(x - 9, y + 5, x - 9, y + 10, x + 9, y + 10, x + 9, y + 5,
-                             fill=ink, width=2)
-        elif self.kind == "json":
-            for sign in (-1, 1):
-                self.create_line(x + sign * 9, y - 9, x + sign * 5, y - 9, x + sign * 5, y - 3,
-                                 x + sign * 2, y, x + sign * 5, y + 3, x + sign * 5, y + 9,
-                                 x + sign * 9, y + 9, fill=ink, width=2)
-        elif self.kind == "result" and ready:
-            self.create_line(x - 9, y, x - 3, y + 6, x + 9, y - 7, fill=ink, width=2)
-        else:
-            self.create_line(x - 7, y + 11, x - 7, y - 10, x + 3, y - 10, x + 8, y - 5,
-                             x + 8, y + 11, x - 7, y + 11, fill=ink, width=2)
-            self.create_line(x + 3, y - 10, x + 3, y - 5, x + 8, y - 5, fill=ink, width=2)
-            self.create_line(x - 3, y + 1, x + 4, y + 1, fill=ink, width=1)
-            self.create_line(x - 3, y + 5, x + 4, y + 5, fill=ink, width=1)
+                    self.save_area = (x0, middle - height / 2, right_edge, middle + height / 2)
+                right_edge = x0 - 8
+            reserved = right - right_edge + 12
+        text_x = x + 62
+        width = max(60, right - text_x - reserved)
+        title_line = fonts["card"].metrics("linespace")
+        body_line = fonts["body"].metrics("linespace")
+        hint_line = fonts["hint"].metrics("linespace") if self.hint else 0
+        y = middle - (title_line + body_line + hint_line + 6) / 2
+        self.create_text(text_x, y, text=self.title, anchor="nw", font=fonts["card"], fill=TEXT, tags=("content",))
+        y += title_line + 3
+        self.create_text(text_x, y, text=fit_text(fonts["body"], self.detail, width), anchor="nw",
+                         font=fonts["body"], fill=TEXT if ready else MUTED, tags=("content",))
+        if self.hint:
+            self.create_text(text_x, y + body_line + 3, text=fit_text(fonts["hint"], self.hint, width), anchor="nw",
+                             font=fonts["hint"], fill=WARNING if "쪽 수" in self.hint else SUCCESS if self.hint.startswith("원고 비교") else MUTED,
+                             tags=("content",))
 
 
 class ConverterWindow:
     def __init__(self, root):
         self.root = root
         self.project = None
-        self.markdown = None
-        self.text_markdown = None    # 텍스트.md: the words only, without layout
         self.output = None
         self.converted_pdf = None
         self.source_name = None
         self.job = None
         self.markdown_results = {}
         self.hancom_results = {}
+        self.markdown_tab = MANUSCRIPT
+        self.last_comparison = None
+        self.last_page_note = None
         self.results = queue.SimpleQueue()
         self.progress_notes = queue.SimpleQueue()   # messages from the worker thread
         self.receiver = None
         self.history_window = None
         self.fonts = screen_fonts(root)
-        ttk.Style(root).theme_use("clam")
+        setup_styles(root)
 
         root.title("TR · 문서 편집")
         root.configure(background=BACKGROUND)
-        root.minsize(MIN_WIDTH, 440)
+        root.minsize(MIN_WIDTH, 480)
         root.geometry(f"{DEFAULT_WIDTH}x{DEFAULT_HEIGHT}")
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.rowconfigure(0, weight=1)
         root.columnconfigure(0, weight=1)
 
-        self.frame = tk.Frame(root, background=BACKGROUND, padx=19, pady=15)
+        self.frame = tk.Frame(root, background=BACKGROUND, padx=16, pady=12)
         self.frame.grid(sticky="nsew")
         self.frame.columnconfigure(0, weight=1)
         self.frame.rowconfigure(4, weight=1)
         self.build_header()
+        self.build_steps()
 
-        cards = tk.Frame(self.frame, background=BACKGROUND)
-        cards.grid(row=1, column=0, sticky="ew", pady=(10, 6))
-        for index, weight in enumerate((5, 5, 8, 6)):
-            cards.columnconfigure(index, weight=weight, uniform="workflow")
-        self.source_card = FileCard(cards, "파일을 이곳에 첨부하세요", "source",
-                                   self.choose_source, lambda: None, None, fonts=self.fonts)
-        self.md_card = FileCard(cards, "AI 업로드용 md 파일", "markdown",
-                                lambda: self.open_file(self.markdown),
-                                lambda: self.markdown if self.job != "export" else None,
-                                self.send_markdown, fonts=self.fonts,
-                                extra=("텍스트 파일",
-                                       lambda: self.text_markdown if self.job != "export" else None,
-                                       lambda: self.open_file(self.text_markdown), self.send_markdown))
-        self.json_card = FileCard(cards, "AI가 편집한 JSON·ZIP 파일은 이곳에 업로드하세요", "json",
-                                 self.choose_json, lambda: None, None, fonts=self.fonts)
-        self.markdown_panel = self.make_result_panel(cards, "Markdown 결과", "원본을 넣으면 여기에 표시됩니다.")
-        self.source_card.grid(row=0, column=0, sticky="nsew", padx=(0, 3))
-        self.md_card.grid(row=0, column=1, sticky="nsew", padx=3)
-        self.markdown_panel.grid(row=0, column=2, sticky="nsew", padx=5, pady=4)
-        self.json_card.grid(row=0, column=3, sticky="nsew", padx=(3, 0))
-
-        self.result_card = FileCard(self.frame, "편집된 한글 파일", "result",
-                                    lambda: self.open_file(self.output),
-                                    lambda: self.output if self.job is None else None,
-                                    self.send_result, fonts=self.fonts, wide=True, save=self.save_result)
-        self.result_card.grid(row=2, column=0, sticky="ew", pady=(0, 3))
-        self.hancom_panel = self.make_result_panel(self.frame, "한글 파일 결과", "변환하거나 편집한 한글 파일이 여기에 표시됩니다.")
-        self.hancom_panel.grid(row=3, column=0, sticky="ew", padx=8, pady=(0, 9))
+        self.result_card = ResultCard(self.frame, lambda: self.open_file(self.output),
+                                      lambda: self.output if self.job is None else None,
+                                      self.send_result, self.save_result, fonts=self.fonts)
+        self.result_card.grid(row=2, column=0, sticky="ew")
+        results = Panel(self.frame, padding=14)
+        results.grid(row=3, column=0, sticky="ew")
+        results.body.columnconfigure(0, weight=1)
+        self.hancom_panel = self.make_result_panel(results.body, "한글 파일 결과",
+                                                   "변환하거나 편집한 한글 파일이 여기에 모입니다.", height=3)
+        self.hancom_panel.grid(row=0, column=0, sticky="ew")
         self.build_activity()
         root.report_callback_exception = self.callback_error
-        root.bind_all("<Control-v>", self.paste_json)
-        root.bind_all("<Control-V>", self.paste_json)
+        root.bind_all("<Control-v>", self.paste_edit)
+        root.bind_all("<Control-V>", self.paste_edit)
         self.refresh()
-        self.set_status("한글·PDF 또는 편집 파일을 여러 개 놓을 수 있습니다. 글로 받은 JSON은 Ctrl+V로 붙여 넣으세요.")
+        self.set_status("① 한글·PDF 원본을 놓으면 AI에게 줄 원고.md가 생깁니다. "
+                        "③ AI가 고친 원고를 놓으면 원본 서식 그대로 한글 파일을 만듭니다.")
         root.update_idletasks()
-        minimum_height = max(630, self.frame.winfo_reqheight())
+        results.fit()
+        self.steps_panel.fit()
+        root.update_idletasks()
+        minimum_height = max(660, self.frame.winfo_reqheight())
         root.minsize(MIN_WIDTH, minimum_height)
         root.geometry(f"{max(MIN_WIDTH, min(DEFAULT_WIDTH, root.winfo_screenwidth() - 36))}x"
                       f"{max(minimum_height, min(DEFAULT_HEIGHT, root.winfo_screenheight() - 80))}")
+        tint_title_bar(root)
         try:
             self.receiver = DropReceiver(root, self.on_drop)
         except (OSError, RuntimeError) as error:
             self.set_status("끌어놓기를 시작할 수 없습니다. 카드를 클릭해 파일을 선택하세요.", "error")
             self.add_log(str(error), "error")
 
-    def make_result_panel(self, parent, title, empty_text):
-        return ResultPanel(parent, title, empty_text, fonts=self.fonts, colors=RESULT_COLORS,
-                           open_file=self.open_file, drag_files=self.drag_selected, save_file=self.save_copy_of,
-                           save_bundle=self.save_bundle, drag_bundle=self.drag_bundle, height=3)
+    # -- building
+    def make_result_panel(self, parent, title, empty_text, height=4):
+        panel = ResultPanel(parent, title, empty_text, fonts=self.fonts, colors=RESULT_COLORS,
+                            open_file=self.open_file, drag_files=self.drag_selected, save_file=self.save_copy_of,
+                            save_bundle=self.save_bundle, drag_bundle=self.drag_bundle, height=height)
+        panel.configure(highlightthickness=0, padx=0, pady=0)
+        panel.save_button.configure(background=SUNKEN, activebackground=HOVER, highlightthickness=0,
+                                    padx=10, pady=3, cursor="hand2")
+        for child in panel.tree.master.winfo_children():
+            if isinstance(child, ttk.Scrollbar):
+                panel.tree.configure(yscrollcommand=quiet_scrollbar(child, "TRIdle.Vertical.TScrollbar"))
+        panel.zip_button.configure(padx=10, pady=3, highlightthickness=0, disabledforeground="#FFFFFF")
+        update_buttons = panel.update_buttons
+
+        def update_with_colors(event=None):
+            update_buttons(event)
+            panel.zip_button.configure(background=ACCENT if panel.paths else "#C3CAF2")
+
+        panel.update_buttons = update_with_colors     # set_paths calls it after every change
+        update_with_colors()
+        return panel
+
+    def flat_button(self, parent, text, command, *, background=BACKGROUND, strong=False):
+        button = tk.Button(parent, text=text, command=command, font=self.fonts["label" if strong else "body"],
+                           background=background, foreground=ACCENT_DARK if strong else TEXT,
+                           activebackground=HOVER, activeforeground=ACCENT_DARK, relief="flat", borderwidth=0,
+                           padx=12, pady=5, cursor="hand2", highlightthickness=0)
+        button.bind("<Enter>", lambda _event: button.configure(background=HOVER))
+        button.bind("<Leave>", lambda _event: button.configure(background=background))
+        return button
 
     def build_header(self):
         bar = tk.Frame(self.frame, background=BACKGROUND)
-        bar.grid(row=0, column=0, sticky="ew")
+        bar.grid(row=0, column=0, sticky="ew", padx=SHADOW, pady=(0, 6))
         bar.columnconfigure(1, weight=1)
-        mark_width = max(46, self.fonts["mark"].measure("TR") + 27)
-        mark = tk.Canvas(bar, width=mark_width, height=42, background=BACKGROUND, highlightthickness=0)
-        mark.grid(row=0, column=0, padx=(0, 8))
-        self.mark_surface = clay_photo(mark, mark_width, 42, "#E5D5F3", outline=CARD_OUTLINE, radius=11)
+        mark = tk.Canvas(bar, width=40, height=40, background=BACKGROUND, highlightthickness=0)
+        self.mark_surface = card_photo(mark, 40, 40, ACCENT, radius=11)
         mark.create_image(0, 0, image=self.mark_surface, anchor="nw")
-        mark.create_text(mark_width // 2, 21, text="TR", font=self.fonts["mark"], fill=ACCENT_DARK)
-        tk.Label(bar, text="문서 편집", bg=BACKGROUND, fg=TEXT,
-                 font=self.fonts["heading"], anchor="w").grid(row=0, column=1, sticky="ew")
-        for column, (label, action) in enumerate(
-            (("JSON 붙여넣기", self.paste_json), ("작업 내역", self.open_history),
-             ("프로젝트 폴더", self.open_projects_folder)), start=2
-        ):
-            button = tk.Button(
-                bar, text=label, command=action, font=self.fonts["label"],
-                background=PAPER, foreground=TEXT, activebackground=LAVENDER, activeforeground=ACCENT_DARK,
-                borderwidth=0, padx=11, pady=4, cursor="hand2", highlightthickness=1,
-                highlightbackground=BORDER, highlightcolor=ACCENT, relief="flat",
-            )
-            button.grid(row=0, column=column, sticky="e", padx=(8, 0))
+        mark.create_text(20, 20, text="TR", font=self.fonts["mark"], fill="#FFFFFF")
+        mark.grid(row=0, column=0, rowspan=2, padx=(0, 12))
+        tk.Label(bar, text="문서 편집", bg=BACKGROUND, fg=TEXT, font=self.fonts["heading"],
+                 anchor="w").grid(row=0, column=1, sticky="sw")
+        self.subtitle = tk.Label(bar, bg=BACKGROUND, fg=MUTED, font=self.fonts["hint"], anchor="w")
+        self.subtitle.grid(row=1, column=1, sticky="nw")
+        actions = tk.Frame(bar, background=BACKGROUND)
+        actions.grid(row=0, column=2, rowspan=2, sticky="e")
+        for column, (label, action) in enumerate((("붙여넣기  Ctrl+V", self.paste_edit),
+                                                  ("작업 내역", self.open_history),
+                                                  ("프로젝트 폴더", self.open_projects_folder))):
+            self.flat_button(actions, label, action).grid(row=0, column=column, padx=(4, 0))
+
+    def build_steps(self):
+        steps = tk.Frame(self.frame, background=BACKGROUND)
+        steps.grid(row=1, column=0, sticky="ew")
+        for index in range(3):
+            steps.columnconfigure(index, weight=1, uniform="steps")
+        self.source_card = DropCard(steps, 1, "원본 넣기", "source", self.choose_source, fonts=self.fonts)
+        self.edit_card = DropCard(steps, 3, "고친 원고 넣기", "edit", self.choose_edit, fonts=self.fonts)
+        self.steps_panel = Panel(steps, padding=16, expand=True, height=214)
+        self.build_markdown(self.steps_panel.body)
+        self.source_card.grid(row=0, column=0, sticky="nsew")
+        self.steps_panel.grid(row=0, column=1, sticky="nsew")
+        self.edit_card.grid(row=0, column=2, sticky="nsew")
+
+    def build_markdown(self, body):
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(1, weight=1)
+        head = tk.Frame(body, background=SURFACE)
+        head.grid(row=0, column=0, sticky="ew")
+        head.columnconfigure(1, weight=1)
+        badge = tk.Canvas(head, width=22, height=22, background=SURFACE, highlightthickness=0)
+        self.badge_surface = card_photo(badge, 22, 22, ACCENT, radius=11)
+        badge.create_image(0, 0, image=self.badge_surface, anchor="nw")
+        badge.create_text(11, 11, text="2", font=self.fonts["step"], fill="#FFFFFF")
+        badge.grid(row=0, column=0)
+        tk.Label(head, text="AI에게 줄 원고", font=self.fonts["label"], background=SURFACE,
+                 foreground=TEXT).grid(row=0, column=1, sticky="w", padx=(9, 0))
+        tabs = tk.Frame(head, background=SUNKEN, highlightthickness=1, highlightbackground=BORDER)
+        tabs.grid(row=0, column=2, sticky="e")
+        self.tab_labels = {}
+        for name, label, _ in MARKDOWN_TABS:
+            tab = tk.Label(tabs, text=label, font=self.fonts["hint"], padx=9, pady=2, cursor="hand2")
+            tab.pack(side="left", padx=1, pady=1)
+            tab.bind("<Button-1>", lambda _event, name=name: self.select_markdown(name))
+            self.tab_labels[name] = tab
+        self.markdown_panel = self.make_result_panel(body, "", "원본을 넣으면 여기에 표시됩니다.", height=3)
+        self.markdown_panel.grid(row=1, column=0, sticky="nsew", pady=(8, 0))
+        foot = tk.Frame(body, background=SURFACE)
+        foot.grid(row=2, column=0, sticky="ew", pady=(6, 0))
+        foot.columnconfigure(0, weight=1)
+        self.markdown_hint = tk.Label(foot, font=self.fonts["hint"], background=SURFACE, foreground=MUTED,
+                                      anchor="w", justify="left")
+        self.markdown_hint.grid(row=0, column=0, sticky="ew")
+        foot.bind("<Configure>", lambda event: self.markdown_hint.configure(wraplength=max(80, event.width - 120)))
+        self.flat_button(foot, "AI 요청문 복사", self.copy_request, background=SURFACE,
+                         strong=True).grid(row=0, column=1, sticky="e")
+        self.select_markdown(MANUSCRIPT)
 
     def build_activity(self):
-        panel = tk.Frame(self.frame, background=PAPER, highlightthickness=1, highlightbackground=BORDER,
-                         padx=12, pady=7)
-        panel.grid(row=4, column=0, sticky="nsew", padx=8)
-        panel.columnconfigure(0, weight=1)
-        panel.rowconfigure(3, weight=1)
-        tk.Label(panel, text="작업 기록", background=PAPER, foreground=TEXT,
+        panel = Panel(self.frame, padding=16, expand=True, height=180)
+        panel.grid(row=4, column=0, sticky="nsew")
+        body = panel.body
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(3, weight=1)
+        tk.Label(body, text="작업 기록", background=SURFACE, foreground=TEXT,
                  font=self.fonts["label"]).grid(row=0, column=0, sticky="w")
-        self.status = tk.Label(panel, background=PAPER, foreground=MUTED, font=self.fonts["body"],
-                               anchor="nw", justify="left", height=2)
-        self.status.grid(row=1, column=0, sticky="ew", pady=(2, 5))
+        self.status = tk.Label(body, background=SURFACE, foreground=MUTED, font=self.fonts["body"],
+                               anchor="nw", justify="left")
+        self.status.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(3, 6))
         style = ttk.Style(self.root)
         style.configure("TR.Horizontal.TProgressbar", background=ACCENT, thickness=4,
-                        troughcolor=LAVENDER, bordercolor=LAVENDER, lightcolor=ACCENT, darkcolor=ACCENT)
-        track = tk.Frame(panel, background=LAVENDER, height=5)
-        track.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 5))
+                        troughcolor=ACCENT_SOFT, bordercolor=ACCENT_SOFT, lightcolor=ACCENT, darkcolor=ACCENT)
+        track = tk.Frame(body, background=ACCENT_SOFT, height=4)
+        track.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 7))
         track.grid_propagate(False)
         track.rowconfigure(0, weight=1)
         track.columnconfigure(0, weight=1)
         self.progress = ttk.Progressbar(track, mode="determinate", style="TR.Horizontal.TProgressbar")
         self.progress.grid(sticky="nsew")
-        self.log = tk.Text(panel, height=2, width=1, wrap="word", state="disabled",
-                           background=PAPER, foreground=MUTED, font=self.fonts["hint"], spacing1=2, spacing3=3,
-                           selectbackground=LAVENDER, selectforeground=TEXT, borderwidth=0,
+        self.log = tk.Text(body, height=3, width=1, wrap="word", state="disabled",
+                           background=SURFACE, foreground=MUTED, font=self.fonts["hint"], spacing1=2, spacing3=3,
+                           selectbackground=ACCENT_SOFT, selectforeground=TEXT, borderwidth=0,
                            highlightthickness=0, padx=2, pady=1)
         self.log.grid(row=3, column=0, sticky="nsew")
-        self.log.tag_configure("time", foreground="#716486")
+        self.log.tag_configure("time", foreground=FAINT)
         self.log.tag_configure("error", foreground=ERROR)
         self.log.tag_configure("ok", foreground=SUCCESS)
-        style.configure("TR.Vertical.TScrollbar", background=LAVENDER, troughcolor=PAPER,
-                        bordercolor=PAPER, lightcolor=LAVENDER, darkcolor=LAVENDER,
-                        arrowsize=12, arrowcolor=MUTED)
-        scroll = ttk.Scrollbar(panel, orient="vertical", command=self.log.yview,
-                               style="TR.Vertical.TScrollbar")
-        self.log.configure(yscrollcommand=scroll.set)
+        self.log.tag_configure("busy", foreground=ACCENT_DARK)
+        self.log.tag_configure("warn", foreground=WARNING)
+        scroll = ttk.Scrollbar(body, orient="vertical", command=self.log.yview, style="TR.Vertical.TScrollbar")
+        self.log.configure(yscrollcommand=quiet_scrollbar(scroll, "TRIdleLog.Vertical.TScrollbar"))
         scroll.grid(row=3, column=1, sticky="ns")
-        panel.bind("<Configure>", lambda event: self.status.configure(wraplength=max(100, event.width - 38)))
+        body.bind("<Configure>", lambda event: self.status.configure(wraplength=max(100, event.width - 10)))
 
+    # -- state
     def refresh(self):
         idle = self.job is None
-        markdown = self.md_card.get_path()
         result = self.result_card.get_path()
-        self.source_card.update_card(self.source_name or "HWP · HWPX · PDF", "끌어놓기 · 클릭 선택", idle)
-        md_placeholder = "AI용.md를 만드는 중입니다" if self.job == "export" else "원본을 놓으면 생성됩니다"
-        self.md_card.update_card(markdown.name if markdown else md_placeholder,
-                                 "끌어서 AI에 첨부" if markdown else "", markdown is not None)
-        self.json_card.update_card("편집.json · 편집.zip", "끌어놓기 · 클릭 · Ctrl+V", idle)
-        result_placeholder = "편집본을 저장하는 중입니다" if self.job == "apply" else "편집 JSON을 놓으면 저장됩니다"
+        self.source_card.update_card("한글·PDF 파일을 끌어 놓으세요", self.source_name or "HWP · HWPX · PDF",
+                                     "끌어놓기 · 클릭해서 선택 · 여러 개 가능", idle,
+                                     ready=self.source_name is not None)
+        self.edit_card.update_card("AI가 고친 원고를 놓으세요", "원고.md · 편집.json · 편집.zip",
+                                   "끌어놓기 · 클릭 · Ctrl+V 붙여넣기", idle)
         converted = result is not None and result == self.converted_pdf
         self.result_card.title = "PDF에서 변환한 한글 파일" if converted else "편집된 한글 파일"
         self.result_card.open_label = "한글에서 열기" if converted else "편집본 열기"
-        self.result_card.update_card(result.name if result else result_placeholder,
-                                     "끌어서 다른 폴더로 · AI로 고치려면 위의 AI용.md를 첨부" if converted
-                                     else "끌어서 다른 폴더로" if result else "",
-                                     result is not None)
-        self.markdown_panel.set_paths(path for path in self.markdown_results if path.is_file())
+        placeholder = "편집본을 저장하는 중입니다" if self.job == "apply" else "고친 원고나 편집 JSON을 놓으면 저장됩니다"
+        if converted:
+            hint = "끌어서 다른 폴더로 · AI로 고치려면 ②의 원고.md를 첨부하세요"
+        elif result is not None:
+            hint = " · ".join(note for note in (self.last_comparison, self.last_page_note) if note)                 or "끌어서 다른 폴더로 옮길 수 있습니다"
+        else:
+            hint = ""
+        self.result_card.update_card(result.name if result else placeholder, hint, result is not None)
+        self.markdown_panel.set_paths(path for path in self.markdown_results
+                                      if path.name == self.markdown_tab and path.is_file())
         self.hancom_panel.set_paths(path for path in self.hancom_results if path.is_file())
+        if self.project is not None:
+            self.subtitle.configure(text=f"프로젝트 · {self.project.name}")
+        else:
+            self.subtitle.configure(text="한글 양식은 그대로 두고, 내용은 AI와 함께 고칩니다")
 
+    def select_markdown(self, name):
+        self.markdown_tab = name
+        for tab_name, tab in self.tab_labels.items():
+            selected = tab_name == name
+            tab.configure(background=SURFACE if selected else SUNKEN,
+                          foreground=ACCENT_DARK if selected else MUTED,
+                          font=self.fonts["label" if selected else "hint"])
+        self.markdown_hint.configure(text=next(tip for tab_name, _, tip in MARKDOWN_TABS if tab_name == name))
+        if hasattr(self, "result_card"):
+            self.refresh()
+
+    def copy_request(self):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(AI_REQUEST)
+        self.set_status("AI 요청문을 복사했습니다. AI 대화창에 원고.md를 첨부하고 붙여 넣은 뒤 [요청] 아래에 원하는 수정을 적으세요.", "ok")
+        self.add_log("AI 요청문을 클립보드에 복사했습니다.", "ok")
+
+    # -- input
     def choose_source(self):
         selected = filedialog.askopenfilenames(parent=self.root, title="원본 파일 첨부",
                                                 filetypes=[("한글 문서 또는 PDF", "*.hwp *.hwpx *.pdf")])
         if selected:
             self.on_drop(tuple(map(Path, selected)))
 
-    def choose_json(self):
+    def choose_edit(self):
         selected = filedialog.askopenfilenames(
-            parent=self.root, title="AI가 편집한 JSON 파일 (그림도 함께 고를 수 있습니다)",
-            filetypes=[("편집 지시와 그림", "*.json *.zip *.txt *.png *.jpg *.jpeg"), ("모든 파일", "*.*")])
+            parent=self.root, title="AI가 고친 원고 또는 편집 JSON (그림도 함께 고를 수 있습니다)",
+            filetypes=[("고친 원고·편집 파일과 그림", "*.md *.json *.zip *.txt *.png *.jpg *.jpeg"), ("모든 파일", "*.*")])
         if selected:
             self.on_drop(tuple(Path(item) for item in selected))
 
@@ -505,7 +705,7 @@ class ConverterWindow:
             if project_metadata(paths[0]):
                 self.load_project(paths[0].resolve())
             else:
-                self.report_error("TR 프로젝트 폴더가 아닙니다. 한컴 파일이나 편집 JSON을 놓아 주세요.")
+                self.report_error("TR 프로젝트 폴더가 아닙니다. 한컴 파일이나 고친 원고를 놓아 주세요.")
             return
         documents = [path for path in paths if path.suffix.lower() in FORMATS | {".pdf"}]
         edits = [path for path in paths if path.suffix.lower() in EDIT_TYPES]
@@ -513,7 +713,7 @@ class ConverterWindow:
         others = [path for path in paths if path not in documents + edits + images]
         if others:
             self.report_error(f"TR이 다룰 수 없는 파일입니다. {others[0].name}  "
-                              "한컴 파일·PDF, 편집 JSON·ZIP, PNG·JPEG 그림을 놓아 주세요.")
+                              "한컴 파일·PDF, 고친 원고(.md)·편집 JSON·ZIP, PNG·JPEG 그림을 놓아 주세요.")
         elif documents:
             if edits or images:
                 self.report_error("원본 파일과 편집 파일·그림은 따로 넣어 주세요.")
@@ -521,7 +721,7 @@ class ConverterWindow:
                 self.start_batch("export", documents)
         elif edits:
             if len(edits) > 1 and images:
-                self.report_error("편집 파일을 여러 개 넣을 때는 JSON과 해당 그림을 파일별로 ZIP에 묶어 주세요.")
+                self.report_error("편집 파일을 여러 개 넣을 때는 원고·JSON과 해당 그림을 파일별로 ZIP에 묶어 주세요.")
             else:
                 self.start_batch("apply", edits, images=images)
         elif images:
@@ -539,7 +739,7 @@ class ConverterWindow:
         self.set_status("그림을 프로젝트의 assets 폴더에 넣었습니다. AI에게 파일명을 알려 주세요.", "ok")
         self.add_log(f"assets에 추가 · {', '.join(names)}", "ok")
 
-    def paste_json(self, _event=None):
+    def paste_edit(self, _event=None):
         if self.job is not None:
             self.add_log("진행 중인 변환이 끝나면 붙여 넣어 주세요.")
             return "break"
@@ -549,7 +749,7 @@ class ConverterWindow:
         try:
             text = self.root.clipboard_get()
         except tk.TclError:
-            self.report_error("클립보드에 글이 없습니다. AI가 보여 준 JSON을 복사한 뒤 다시 붙여 넣어 주세요.")
+            self.report_error("클립보드에 글이 없습니다. AI가 보여 준 원고나 JSON을 복사한 뒤 다시 붙여 넣어 주세요.")
             return "break"
         candidate = Path(text.strip().strip('"')) if len(text) < 1000 and "\n" not in text.strip() else None
         try:
@@ -560,6 +760,8 @@ class ConverterWindow:
             pass
         self.start_batch("apply", (None,), text=text)
         return "break"
+
+    paste_json = paste_edit   # older name, kept for callers
 
     def choose_missing_images(self, pending):
         for name, note in pending.missing:
@@ -575,6 +777,7 @@ class ConverterWindow:
             else:
                 self.add_log(f"{name}을 고르지 않았습니다. 이 그림 편집은 건너뜁니다.", "error")
 
+    # -- batch
     def start_batch(self, kind, paths, *, text=None, images=()):
         self.job = kind
         self.batch_paths = deque(paths)
@@ -588,7 +791,10 @@ class ConverterWindow:
         self.hancom_results.clear()
         if kind == "export":
             self.markdown_results.clear()
+        self.collect_project_markdown = not self.markdown_results
         self.output = None
+        self.last_comparison = None
+        self.last_page_note = None
         self.progress.configure(mode="determinate", maximum=self.batch_total, value=0)
         self.refresh()
         self.advance_batch()
@@ -615,15 +821,14 @@ class ConverterWindow:
 
         path = self.batch_paths.popleft()
         self.batch_index += 1
-        self.batch_label = f"{self.batch_index}/{self.batch_total} · {path.name if path else '붙여 넣은 JSON'}"
+        self.batch_label = f"{self.batch_index}/{self.batch_total} · {path.name if path else '붙여 넣은 원고·JSON'}"
         self.set_status(self.batch_label, "busy")
-        self.add_log(f"처리 중 · {self.batch_label}")
+        self.add_log(f"처리 중 · {self.batch_label}", "busy")
         if self.job == "export":
             self.run_job(export_dropped, path, self.progress_notes.put)
         else:
             try:
-                pending = prepare_edit(path, text=self.batch_text, images=self.batch_images,
-                                       active_project=self.batch_project)
+                pending = self.prepare(path)
                 self.choose_missing_images(pending)
             except Exception as error:
                 detail = str(error) or type(error).__name__
@@ -631,6 +836,17 @@ class ConverterWindow:
                 self.root.after_idle(self.advance_batch)
                 return
             self.run_job(finish_edit, pending)
+
+    def prepare(self, path):
+        options = {"text": self.batch_text, "images": self.batch_images, "active_project": self.batch_project}
+        try:
+            return prepare_edit(path, **options)
+        except LargeDeletion as error:
+            question = (f"{error}\n\n원고에 없는 문단·표를 원본에서도 지울까요?\n"
+                        "‘아니요’를 누르면 이 원고는 적용하지 않습니다.")
+            if not messagebox.askyesno("TR · 많이 지워지는 원고", question, icon="warning", parent=self.root):
+                raise ValueError("원고에서 많이 빠진 부분이 있어 적용하지 않았습니다.") from None
+            return prepare_edit(path, allow_large_delete=True, **options)
 
     def run_job(self, action, *args):
         def work():
@@ -661,13 +877,15 @@ class ConverterWindow:
         elif self.job == "export":
             project, detail = result
             self.select_project(project)
-            self.add_markdown_results()
+            self.add_markdown_results(project)
             if self.converted_pdf is not None:
                 self.hancom_results[self.converted_pdf] = None
             self.add_log(f"{detail}  {project}", "ok")
         else:
             project, output, report, report_path = result
             self.select_project(project)
+            if self.collect_project_markdown:
+                self.add_markdown_results(project)
             self.output = output
             self.hancom_results[output] = None
             if report.failures or report.unresolved:
@@ -676,9 +894,18 @@ class ConverterWindow:
             for note in report.notes:
                 self.add_log(f"AI 메모 · {note}")
             for warning in report.warnings:
-                self.add_log(f"참고 · {warning}")
-            for number, _, error in report.failures:
-                self.add_log(f"{number}번째 편집 건너뜀 · {error}", "error")
+                if warning.startswith("원고 비교"):
+                    self.last_comparison = warning
+                    self.add_log(warning, "ok")
+                elif warning.startswith("쪽 수가"):
+                    pages = re.findall(r"(\d+)쪽", warning)
+                    self.last_page_note = (f"쪽 수 {pages[0]} → {pages[1]}쪽, 쪽 배치를 확인하세요"
+                                           if len(pages) >= 2 else "쪽 수가 바뀌었습니다")
+                    self.add_log(f"참고 · {warning}", "warn")
+                else:
+                    self.add_log(f"참고 · {warning}")
+            for number, _, error_text in report.failures:
+                self.add_log(f"{number}번째 편집 건너뜀 · {error_text}", "error")
             for label, instruction in report.unresolved:
                 self.add_log(f"남은 지시 {label} · {instruction}", "error")
             if report_path is not None:
@@ -688,15 +915,18 @@ class ConverterWindow:
         self.refresh()
         self.root.after_idle(self.advance_batch)
 
-    def add_markdown_results(self):
-        self.markdown_results.update(dict.fromkeys(path for path in (self.markdown, self.text_markdown) if path))
+    # -- projects
+    def add_markdown_results(self, project):
+        manuscript = manuscript_document(project)
+        if manuscript is not None:
+            self.markdown_results[manuscript] = None
+        self.markdown_results[project / AI_DOCUMENT] = None
+        plain = text_document(project)
+        if plain is not None:
+            self.markdown_results[plain] = None
 
     def select_project(self, project):
         self.project = project
-        self.markdown = project / AI_DOCUMENT
-        if not self.markdown.is_file():
-            self.markdown = None
-        self.text_markdown = text_document(project)
         meta = project_metadata(project) or {}
         source_name = meta.get("pdf_name") or meta.get("source_name")
         self.source_name = source_name if isinstance(source_name, str) and source_name else project.name
@@ -711,8 +941,10 @@ class ConverterWindow:
             self.report_error(f"프로젝트를 찾을 수 없습니다. {project}")
             return False
         self.select_project(project)
+        self.last_comparison = None
+        self.last_page_note = None
         self.markdown_results.clear()
-        self.add_markdown_results()
+        self.add_markdown_results(project)
         self.hancom_results = dict.fromkeys(project_outputs(project))
         if self.converted_pdf is not None:
             self.hancom_results[self.converted_pdf] = None
@@ -740,7 +972,9 @@ class ConverterWindow:
             self.root, fonts=self.fonts, colors=RESULT_COLORS, active_project=self.project,
             load_project=self.load_project, open_file=self.open_file,
         )
+        restyle_history(self.history_window)
 
+    # -- messages
     def set_status(self, text, level="idle"):
         colors = {"idle": MUTED, "busy": ACCENT_DARK, "ok": SUCCESS, "error": ERROR}
         self.status.configure(text=text, foreground=colors[level])
@@ -761,6 +995,7 @@ class ConverterWindow:
         traceback.print_exception(error_type, error, stack)
         self.report_error(str(error) or error_type.__name__)
 
+    # -- files
     def open_file(self, path):
         if path is None:
             return
@@ -775,9 +1010,6 @@ class ConverterWindow:
                 os.startfile("notepad.exe", arguments=f'"{path}"')
         except OSError as error:
             self.report_error(str(error))
-
-    def send_markdown(self, path):
-        self.send_file(path, allow_move=False)
 
     def send_result(self, path):
         if self.send_file(path, allow_move=True) == "move":
@@ -821,7 +1053,8 @@ class ConverterWindow:
 
     @staticmethod
     def bundle_title(paths):
-        return "TR Markdown 묶음" if paths[0].suffix.lower() == ".md" else "TR 한글 파일 묶음"
+        return {MANUSCRIPT: "TR 원고 묶음", AI_DOCUMENT: "TR AI용 md 묶음", TEXT_DOCUMENT: "TR 텍스트 묶음"}.get(
+            paths[0].name, "TR 한글 파일 묶음")
 
     def save_bundle(self, paths):
         target = self.ask_destination("ZIP 묶음 저장", self.bundle_title(paths) + ".zip", "ZIP 묶음")
