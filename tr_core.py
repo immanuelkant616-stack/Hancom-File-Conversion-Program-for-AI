@@ -36,7 +36,7 @@ OBJECTS = {
 PREFIXES = {"P": ("P", "paragraph"), "SECTION": ("S", "section"),
             "COLDEF": ("C", "columns"), "TABLE": ("T", "table"),
             "PICTURE": ("I", "picture")}
-CHARACTER_FIELDS = {"bold", "italic", "size_pt", "color", "font", "highlight"}
+CHARACTER_FIELDS = {"bold", "italic", "underline", "size_pt", "color", "font", "highlight"}
 NO_SHADE = 0xFFFFFFFF
 PARAGRAPH_FIELDS = {"align", "line_spacing_percent", "space_before_pt", "space_after_pt",
                     "page_break", "column_break", "indent_pt", "left_margin_pt", "right_margin_pt",
@@ -191,8 +191,10 @@ def replace_selection(pieces, new):
         new = ""
 
 
-def styled_run(paragraph, run, char, start, end, shape_id):
-    if run.get("CharShape") == shape_id:
+def styled_run(paragraph, run, char, start, end, shape_id, *, style=None):
+    original_attributes = dict(char.attrib)
+    styled_attributes = original_attributes if style is None else {**original_attributes, "Style": style}
+    if run.get("CharShape") == shape_id and styled_attributes == original_attributes:
         return
     children = list(run)
     index = children.index(char)
@@ -200,15 +202,19 @@ def styled_run(paragraph, run, char, start, end, shape_id):
     del run[index:]
     value = char_value(char)
     if start:
-        set_char(ET.SubElement(run, "CHAR"), value[:start])
+        set_char(ET.SubElement(run, "CHAR", original_attributes), value[:start])
     styled = ET.Element("TEXT", {**run.attrib, "CharShape": shape_id})
-    set_char(ET.SubElement(styled, "CHAR"), value[start:end])
+    if start == 0 and end == len(value):
+        char.attrib.update(styled_attributes)
+        styled.append(char)
+    else:
+        set_char(ET.SubElement(styled, "CHAR", styled_attributes), value[start:end])
     position = list(paragraph).index(run)
     paragraph.insert(position + 1, styled)
     if end < len(value) or following:
         tail = ET.Element("TEXT", run.attrib)
         if end < len(value):
-            set_char(ET.SubElement(tail, "CHAR"), value[end:])
+            set_char(ET.SubElement(tail, "CHAR", original_attributes), value[end:])
         tail.extend(following)
         paragraph.insert(position + 2, tail)
     if not len(run):
@@ -228,6 +234,8 @@ class Document:
         counters = Counter()
         for element in self.body.iter():
             kind = PREFIXES.get(element.tag)
+            if element.tag == "FIELDBEGIN" and element.get("Type") == "Memo":
+                kind = ("MEM", "memo")
             if kind is None and element.tag in OBJECTS:
                 kind = ("O", OBJECTS[element.tag])
             if kind:
@@ -496,21 +504,9 @@ class Document:
                 remove_inline(char, mark)
 
     def memo_ends(self):
-        """Map each memo start to its end. Memo ends carry no instance id, so pair them in order."""
-        ends, starts = {}, []
-        for run in self.body.iter("TEXT"):
-            for item in run:
-                if item.get("Type") != "Memo":
-                    continue
-                if item.tag == "FIELDBEGIN":
-                    starts.append(item)
-                elif item.tag == "FIELDEND":
-                    if not starts:
-                        raise ValueError("시작 표시 없는 메모 끝 표시가 있어 메모를 지우지 않았습니다.")
-                    ends[starts.pop()] = (run, item)
-        if starts:
-            raise ValueError("끝 표시가 없는 메모가 있어 메모를 지우지 않았습니다.")
-        return ends
+        from tr_memos import memo_ends
+
+        return memo_ends(self)
 
     def delete_memos(self, paragraph):
         """Remove the memos anchored in a paragraph; the text they annotate stays."""
@@ -566,7 +562,7 @@ class Document:
             raise ValueError("변경할 글자 서식을 하나 이상 지정하세요.")
         variants = {}
         attributes = {}
-        for field, tag in (("bold", "BOLD"), ("italic", "ITALIC")):
+        for field, tag in (("bold", "BOLD"), ("italic", "ITALIC"), ("underline", "UNDERLINE")):
             if field in operation:
                 if type(operation[field]) is not bool:
                     raise ValueError(f"{field}는 참 또는 거짓이어야 합니다.")
@@ -592,6 +588,8 @@ class Document:
 
     def character_variant(self, original_id, changes):
         """Id of a character shape like original_id with changes applied, reusing an identical shape."""
+        from tr_mdops import FLAG_ATTRIBUTES, SHAPE_ORDER
+
         variants, attributes, font = changes
         styles = self.root.find("HEAD/MAPPINGTABLE/CHARSHAPELIST")
         if styles is None:
@@ -610,8 +608,13 @@ class Document:
             font_ids.attrib.update(self.font_references(font))
         for tag, enabled in variants.items():
             found = clone.find(tag)
-            if enabled and found is None:
-                ET.SubElement(clone, tag)
+            if enabled and (found is None or found.get("Type", "").casefold() == "none"):
+                if found is not None:
+                    clone.remove(found)
+                rank = SHAPE_ORDER.index(tag)
+                index = next((index for index, child in enumerate(clone)
+                              if child.tag in SHAPE_ORDER and SHAPE_ORDER.index(child.tag) > rank), len(clone))
+                clone.insert(index, ET.Element(tag, FLAG_ATTRIBUTES.get(tag, {})))
             elif not enabled and found is not None:
                 clone.remove(found)
 
@@ -713,9 +716,16 @@ class Document:
                 record["style"] = element.get("Style", "0")
                 offset = 0
                 runs = []
+                named_spans = []
                 for run in element.findall("TEXT"):
                     shape = run.get("CharShape", "0")
-                    length = sum(len(char_value(char)) for char in run.findall("CHAR"))
+                    length = 0
+                    for char in run.findall("CHAR"):
+                        size = len(char_value(char))
+                        style = char.get("Style")
+                        if size and style is not None:
+                            named_spans.append([style, offset + length, offset + length + size])
+                        length += size
                     if length:
                         if runs and runs[-1][0] == shape:
                             runs[-1][2] = offset + length
@@ -726,6 +736,8 @@ class Document:
                     record["char_shape"] = runs[0][0]
                 elif runs:
                     record["char_runs"] = runs
+                if named_spans:
+                    record["char_styles"] = named_spans
                 for key in ("PageBreak", "ColumnBreak"):
                     if element.get(key) == "true":
                         record[key] = True
@@ -743,6 +755,11 @@ class Document:
                               gap_mm=round(int(element.get("SameGap", "0")) * 25.4 / 7200, 2))
             elif category == "table":
                 record.update(rows=element.get("RowCount"), cols=element.get("ColCount"))
+            elif category == "memo":
+                from tr_memos import memo_author, memo_text
+
+                anchor = parents.get(parent)
+                record.update(anchor=self.labels.get(anchor), author=memo_author(element), text=memo_text(self, element))
             else:
                 record["tag"] = element.tag
                 size = element.find("SHAPEOBJECT/SIZE")
@@ -847,12 +864,15 @@ def preview_line_layout(document, pdf):
 
 
 def operation_handlers():
+    from tr_formatting import NAMED_STYLE_FIELDS, apply_named_style
     from tr_layout import LAYOUT_FIELDS, apply_layout
     from tr_mdops import MD_FIELDS, apply_md
+    from tr_memos import MEMO_FIELDS, apply_memo
     from tr_objects import OBJECT_FIELDS, apply_object
 
     return ((TEXT_FIELDS, lambda document, edit: document.text_edit(edit)),
-            (LAYOUT_FIELDS, apply_layout), (OBJECT_FIELDS, apply_object), (MD_FIELDS, apply_md))
+            (LAYOUT_FIELDS, apply_layout), (OBJECT_FIELDS, apply_object), (MD_FIELDS, apply_md),
+            (NAMED_STYLE_FIELDS, apply_named_style), (MEMO_FIELDS, apply_memo))
 
 
 def apply_operation(document, operation, groups=None):
@@ -1051,7 +1071,7 @@ def _shade_runs(document):
     return paragraphs
 
 
-def check_native(expected, actual, *, verify_highlights=False):
+def check_native(expected, actual, *, verify_highlights=False, verify_typography=False):
     # The native writer may renumber styles and omit empty text runs.
     def signature(document):
         return (
@@ -1071,6 +1091,18 @@ def check_native(expected, actual, *, verify_highlights=False):
         raise RuntimeError(f"한글 저장 후 구조가 달라졌습니다. {', '.join(differences)}. 결과를 게시하지 않았습니다.")
     if verify_highlights and _shade_runs(expected) != _shade_runs(actual):
         raise RuntimeError("한글 저장 후 글자 배경색이나 적용 범위가 달라져 결과를 저장하지 않았습니다.")
+    from tr_memos import memo_signature
+
+    if memo_signature(expected) != memo_signature(actual):
+        raise RuntimeError("한글 저장 후 메모 본문 또는 적용 위치가 달라져 결과를 저장하지 않았습니다.")
+    if verify_typography:
+        from tr_formatting import typography_signature
+
+        for index, (before, after) in enumerate(zip(typography_signature(expected), typography_signature(actual)), 1):
+            if before != after:
+                labels = [label for label, want, got in zip(("문단 스타일", "문단 모양", "글자 서식"), before, after)
+                          if want != got]
+                raise RuntimeError(f"한글 저장 후 {index}번째 문단의 {', '.join(labels)}이 달라져 결과를 저장하지 않았습니다.")
 
 
 def check_file_format(path):
@@ -1129,12 +1161,19 @@ def apply_project(project, edits, output, *, pdf=None, strict=False):
                 details = "\n".join(f"{number}번째: {error}" for number, _, error in report.failures)
                 raise ValueError(f"적용할 수 있는 편집이 없습니다.\n{details}")
             report.unresolved = document.unresolved_directives()
+            from tr_formatting import split_styled_inline_controls
+
+            split_styled_inline_controls(document)
             hml = folder / "edited.xml"
             ET.ElementTree(document.root).write(hml, encoding="utf-8", xml_declaration=True)
             verified = folder / "verify.xml"
             hancom("build", hml, staged, stage_pdf, verified)
             verify_highlights = any(isinstance(op, dict) and "highlight" in op for op in operations)
-            check_native(document, Document.read(verified, project), verify_highlights=verify_highlights)
+            verify_typography = any(isinstance(op, dict) and (op.get("exact") is True
+                                    or op.get("op") == "apply_named_style"
+                                    or op.get("op") in {"format_text", "format_paragraph"}) for op in operations)
+            check_native(document, Document.read(verified, project), verify_highlights=verify_highlights,
+                         verify_typography=verify_typography)
         check_file_format(staged)
         publish_file(staged, output)
         if pdf is not None:

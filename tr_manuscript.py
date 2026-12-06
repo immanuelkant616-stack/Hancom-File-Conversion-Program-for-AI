@@ -13,6 +13,7 @@ from pathlib import Path
 import tr_md
 from tr_core import LOCAL, Document, read_json
 from tr_mdcompile import manuscript_request
+from tr_formatting import native_format_profile
 from tr_profile import build_profile, exemplar_lines, write_profile
 
 MANUSCRIPT = tr_md.MANUSCRIPT        # 원고.md
@@ -41,6 +42,7 @@ def write_manuscript(folder, document, project_id, source_name, *, keep_existing
         profile["char_classes"] = {cls: writer.book.describe(cls[1:])
                                    for cls in sorted(writer.used_classes, key=lambda name: int(name[1:]))}
     profile["manuscript"] = dict(writer.stats)
+    profile["native_format"] = native_format_profile(document)
     (folder / LOCAL).mkdir(exist_ok=True)
     (folder / LOCAL / ORIGINAL).write_text(text, encoding="utf-8")
     if not (keep_existing and (folder / MANUSCRIPT).exists()):

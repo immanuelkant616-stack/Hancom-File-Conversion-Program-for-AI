@@ -23,13 +23,14 @@ from tr_md import (Atom, HILITE, ShapeBook, Labels, CHAR_SPECIALS, SPECIAL_TAGS,
                    dominant_shape, items_to_atoms, paragraph_items, parse_inline)
 
 
+EXACT_OPERATIONS = {"set_text", "add_paragraphs", "set_table_rows", "add_table"}
 MD_FIELDS = {
-    "set_text": ({"target", "text"}, set()),
-    "add_paragraphs": ({"target", "paragraphs"}, {"position", "ids"}),
+    "set_text": ({"target", "text"}, {"exact"}),
+    "add_paragraphs": ({"target", "paragraphs"}, {"position", "ids", "exact"}),
     "move_block": ({"target", "anchor"}, {"position"}),
     "delete_block": ({"target"}, set()),
-    "set_table_rows": ({"target", "rows"}, set()),
-    "add_table": ({"target", "like", "cells"}, {"position", "id"}),
+    "set_table_rows": ({"target", "rows"}, {"exact"}),
+    "add_table": ({"target", "like", "cells"}, {"position", "id", "exact"}),
     "set_style": ({"target", "like"}, set()),
 }
 
@@ -66,6 +67,8 @@ def context(doc):
 
 
 def apply_md(doc, operation):
+    if "exact" in operation and type(operation["exact"]) is not bool:
+        raise ValueError("exact는 참 또는 거짓이어야 합니다.")
     HANDLERS[operation["op"]](doc, operation)
 
 
@@ -119,14 +122,23 @@ def flag_variant(doc, shape_id, add, remove=()):
     return identifier
 
 
-def resolve_shape(doc, atom, base):
+def resolve_shape(doc, atom, base, *, exact=False):
     """Character shape for a new or re-marked atom: its class (or the base) plus its marks."""
     ctx = context(doc)
     start = base
-    if atom.cls and atom.cls[1:] in ctx.book.shapes:
-        start = atom.cls[1:]
+    style = None
+    if atom.style:
+        from tr_formatting import named_style
+
+        style = named_style(doc, atom.style, "Char")
+        start = style.get("CharShape", "0")
+    if atom.cls:
+        if atom.cls[1:] in ctx.book.shapes:
+            start = atom.cls[1:]
+        elif exact or atom.style:
+            raise ValueError(f"원본에 {atom.cls} 글자 모양이 없습니다.")
     marks = set(atom.marks) - {HILITE}
-    return flag_variant(doc, start, marks)
+    return flag_variant(doc, start, marks), style.get("Id") if style is not None else None
 
 
 # ----------------------------------------------------------------- paragraph rewrite
@@ -210,12 +222,12 @@ def align(old_atoms, new_atoms, fresh):
     return result
 
 
-def rewrite_paragraph(doc, paragraph, text, *, fresh=False):
+def rewrite_paragraph(doc, paragraph, text, *, fresh=False, exact=False):
     """Replace the paragraph's content with TR inline Markdown, keeping its formatting."""
     ctx = context(doc)
     items = paragraph_items(doc, paragraph, ctx.labels)
     base = dominant_shape(paragraph)
-    old_atoms, owners = items_to_atoms(items, ctx.book, base)
+    old_atoms, owners = items_to_atoms(items, ctx.book, base, exact=exact)
     new_atoms = parse_inline(text)
     if not fresh and len(old_atoms) == len(new_atoms) and all(a.same(b) for a, b in zip(old_atoms, new_atoms)):
         return
@@ -246,10 +258,12 @@ def rewrite_paragraph(doc, paragraph, text, *, fresh=False):
         if source is not None and source.kind == "char" and how == "equal" and atom.same(old_atoms[old_index]):
             shape, style = source.shape, source.style
         else:
-            shape = resolve_shape(doc, atom, base)
-            style = source.style if source is not None and source.kind == "char" and source.shape == shape else None
-            if source is None and previous is not None and previous.kind == "char" and previous.shape == shape:
-                style = previous.style
+            shape, style = resolve_shape(doc, atom, base, exact=exact)
+            if not exact and not atom.style:
+                if source is not None and source.kind == "char" and source.shape == shape:
+                    style = source.style
+                elif source is None and previous is not None and previous.kind == "char" and previous.shape == shape:
+                    style = previous.style
         mark = None
         if HILITE in atom.marks:
             if source is not None and source.mark is not None:
@@ -484,7 +498,7 @@ def _set_text(doc, operation):
     text = operation["text"]
     if not isinstance(text, str) or "\n" in text:
         raise ValueError("text는 줄바꿈 없는 문자열이어야 합니다.")
-    rewrite_paragraph(doc, paragraph, text)
+    rewrite_paragraph(doc, paragraph, text, exact=operation.get("exact", False))
 
 
 def _set_style(doc, operation):
@@ -513,7 +527,7 @@ def _add_paragraphs(doc, operation):
         else:
             like = doc.get(like_label, "paragraph")
         node = clone_paragraph(like)
-        rewrite_paragraph(doc, node, spec.get("text", ""), fresh=True)
+        rewrite_paragraph(doc, node, spec.get("text", ""), fresh=True, exact=operation.get("exact", False))
         if spec.get("page_break"):
             node.set("PageBreak", "true")
         if spec.get("column_break"):
@@ -572,7 +586,7 @@ def _cell_texts(value):
     raise ValueError("칸 내용은 문단 문자열의 배열이어야 합니다.")
 
 
-def set_cell_paragraphs(doc, cell, texts, *, fresh=False):
+def set_cell_paragraphs(doc, cell, texts, *, fresh=False, exact=False):
     paralist = cell.find("PARALIST")
     if paralist is None:
         raise ValueError("칸에 문단 목록이 없습니다.")
@@ -585,16 +599,16 @@ def set_cell_paragraphs(doc, cell, texts, *, fresh=False):
         if index < len(old) and like_label is None:
             paragraph = old[index]
             if fresh:
-                rewrite_paragraph(doc, paragraph, text, fresh=True)
+                rewrite_paragraph(doc, paragraph, text, fresh=True, exact=exact)
             else:
                 items = paragraph_items(doc, paragraph, ctx.labels)
-                atoms, _ = items_to_atoms(items, ctx.book, dominant_shape(paragraph))
+                atoms, _ = items_to_atoms(items, ctx.book, dominant_shape(paragraph), exact=exact)
                 if tr_md.serialize_inline(atoms, in_table=True) != text:
-                    rewrite_paragraph(doc, paragraph, text)
+                    rewrite_paragraph(doc, paragraph, text, exact=exact)
         else:
             like = doc.get(like_label, "paragraph") if like_label else old[min(index, len(old) - 1)]
             node = clone_paragraph(like)
-            rewrite_paragraph(doc, node, text, fresh=True)
+            rewrite_paragraph(doc, node, text, fresh=True, exact=exact)
             paralist.append(node)
             remember(doc, node, paralist)
     for extra in old[len(texts):]:
@@ -602,7 +616,7 @@ def set_cell_paragraphs(doc, cell, texts, *, fresh=False):
             paralist.remove(extra)
 
 
-def fill_cell(doc, cell, texts):
+def fill_cell(doc, cell, texts, *, exact=False):
     """Replace a cloned cell's paragraphs with new text, cloning the cell's own paragraphs."""
     paralist = cell.find("PARALIST")
     if paralist is None:
@@ -615,13 +629,14 @@ def fill_cell(doc, cell, texts):
         like = spec.get("like") if isinstance(spec, dict) else None
         model = doc.get(like, "paragraph") if like else models[min(index, len(models) - 1)]
         node = clone_paragraph(model)
-        rewrite_paragraph(doc, node, text, fresh=True)
+        rewrite_paragraph(doc, node, text, fresh=True, exact=exact)
         paralist.append(node)
 
 
 def _set_table_rows(doc, operation):
     table = doc.get(operation["target"], "table")
     specs = operation["rows"]
+    exact = operation.get("exact", False)
     if not isinstance(specs, list) or not specs:
         raise ValueError("rows에는 행 설명을 하나 이상 담은 배열을 입력하세요.")
     rows = table.findall("ROW")
@@ -659,7 +674,7 @@ def _set_table_rows(doc, operation):
                              if int(node.get("ColAddr", "-1")) == int(column) - 1), None)
                 if cell is None:
                     raise ValueError(f"{number}행 {column}열 칸을 찾을 수 없습니다.")
-                set_cell_paragraphs(doc, cell, texts)
+                set_cell_paragraphs(doc, cell, texts, exact=exact)
             new_rows.append(row)
         elif "like" in spec:
             number = spec["like"]
@@ -674,7 +689,7 @@ def _set_table_rows(doc, operation):
             if len(cells) > len(row_cells):
                 raise ValueError(f"새 행의 칸이 {len(cells)}개인데 본뜬 행은 {len(row_cells)}칸입니다.")
             for cell, texts in zip(row_cells, cells + [[""]] * (len(row_cells) - len(cells))):
-                fill_cell(doc, cell, texts)
+                fill_cell(doc, cell, texts, exact=exact)
             new_rows.append(row)
         else:
             raise ValueError("rows의 항목에는 row(기존 행) 또는 like(본뜰 행)가 있어야 합니다.")
@@ -719,6 +734,7 @@ def _fresh_instance_ids(doc, element):
 def _add_table(doc, operation):
     like = doc.get(operation["like"], "table")
     cells = operation["cells"]
+    exact = operation.get("exact", False)
     if (not isinstance(cells, list) or not cells or not all(isinstance(row, list) and row for row in cells)):
         raise ValueError("cells에는 행마다 칸 내용을 담은 2차원 배열을 입력하세요.")
     columns = max(len(row) for row in cells)
@@ -763,7 +779,7 @@ def _add_table(doc, operation):
             cell.set("RowSpan", "1")
             cell.set("ColSpan", "1")
             cell.set("Width", str(widths[c]))
-            fill_cell(doc, cell, row_cells[c] if c < len(row_cells) else [""])
+            fill_cell(doc, cell, row_cells[c] if c < len(row_cells) else [""], exact=exact)
             row.append(cell)
         new_rows.append(row)
     for offset, row in enumerate(new_rows):

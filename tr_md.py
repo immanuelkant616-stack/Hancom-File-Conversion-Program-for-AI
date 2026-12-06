@@ -16,7 +16,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 
 
-VERSION = 1
+VERSION = 2
 MANUSCRIPT = "원고.md"
 ORIGINAL = "manuscript.md"          # the exported manuscript, kept in .tr for comparison
 PROFILE = "양식프로필.json"
@@ -48,7 +48,7 @@ PREFIX_TOKENS = {"번호", "글머리표"}
 # Escapes the inline parser understands. Everything else after a backslash is literal.
 ESCAPABLE = set("\\*~=<>[]{}|⟦⟧#:!`")
 INLINE_TAG = re.compile(r"<(/?)(b|strong|i|em|u|s|del|sup|sub|mark)>", re.IGNORECASE)
-SPAN_END = re.compile(r"\]\{\.(c\d+)\}")
+SPAN_END = re.compile(r"\]\{(?:(?:\.(c\d+))(?:[ \t]+\.(s\d+))?|\.(s\d+))\}")
 TOKEN_LABEL = re.compile(r"^(\S+?)(?:\s+([A-Z]\d{4}))?(?:\s*:\s*(.*))?$", re.S)
 ANCHOR = re.compile(r"(?:^|[ \t])\{\s*([#+])\s*([A-Z]\d{4}|N[0-9A-Za-z_]{1,24})\s*\}[ \t]*$")
 FENCE = re.compile(r"^(:{3,})[ \t]*(.*?)[ \t]*$")
@@ -69,14 +69,15 @@ LIST_MARKER = re.compile(
 class Atom:
     """One character or one ⟦token⟧ of a paragraph, with its inline formatting."""
 
-    __slots__ = ("kind", "value", "marks", "cls", "label")
+    __slots__ = ("kind", "value", "marks", "cls", "label", "style")
 
-    def __init__(self, kind, value, marks=frozenset(), cls=None, label=None):
+    def __init__(self, kind, value, marks=frozenset(), cls=None, label=None, style=None):
         self.kind = kind            # "c" character, "t" token
         self.value = value          # the character, or the token key ("그림 I0003")
         self.marks = marks
         self.cls = cls              # "c12": an absolute character shape
         self.label = label          # full token text ("그림 I0003: [A]")
+        self.style = style          # "s7": a named character style
 
     @property
     def key(self):
@@ -85,7 +86,8 @@ class Atom:
         return ("c", " " if self.value in " 　 " else self.value)
 
     def same(self, other):
-        return (self.kind, self.value, self.marks, self.cls) == (other.kind, other.value, other.marks, other.cls)
+        return (self.kind, self.value, self.marks, self.cls, self.style) == (
+            other.kind, other.value, other.marks, other.cls, other.style)
 
     def __repr__(self):
         return f"Atom({self.kind}{self.value!r}{sorted(self.marks) if self.marks else ''}{self.cls or ''})"
@@ -147,12 +149,13 @@ def serialize_inline(atoms, *, in_table=False):
             continue
         end = index
         while (end < count and atoms[end].kind == "c" and atoms[end].marks == atom.marks
-               and atoms[end].cls == atom.cls):
+               and atoms[end].cls == atom.cls and atoms[end].style == atom.style):
             end += 1
         raw = "".join(item.value for item in atoms[index:end])
-        text = _escape_text(raw, in_table, bool(atom.cls))
-        if atom.cls:
-            text = f"[{text}]{{.{atom.cls}}}"
+        classes = " ".join(f".{value}" for value in (atom.cls, atom.style) if value)
+        text = _escape_text(raw, in_table, bool(classes))
+        if classes:
+            text = f"[{text}]{{{classes}}}"
         plain_ok = _delimiter_ok(raw)
         for mark in reversed(MARK_ORDER):
             if mark not in atom.marks:
@@ -225,10 +228,11 @@ def parse_inline(text):
         if char == "]":
             match = SPAN_END.match(text, index)
             if match:
-                pieces.append(["d", "rbr", {"raw": match.group(0), "cls": match.group(1)}])
+                shape, style, style_only = match.groups()
+                pieces.append(["d", "rbr", {"raw": match.group(0), "format": (shape, style or style_only)}])
                 index = match.end()
             else:
-                pieces.append(["d", "rbr", {"raw": "]", "cls": None}])
+                pieces.append(["d", "rbr", {"raw": "]"}])
                 index += 1
             continue
         pieces.append(["c", char, None])
@@ -239,7 +243,7 @@ def parse_inline(text):
             return
         piece[0], piece[1], piece[2] = "lit", piece[2]["raw"], None
 
-    # Brackets: a ] closes the latest [; only ]{.cN} makes the pair a span.
+    # Brackets: only a closing bracket followed by style references makes a span.
     stack = []
     for piece in pieces:
         if piece[0] != "d":
@@ -249,8 +253,8 @@ def parse_inline(text):
         elif piece[1] == "rbr":
             if stack:
                 opener = stack.pop()
-                if piece[2]["cls"]:
-                    opener[1], opener[2] = "span_open", {"cls": piece[2]["cls"], "raw": "["}
+                if "format" in piece[2]:
+                    opener[1], opener[2] = "span_open", piece[2]
                     piece[1] = "span_close"
                 else:
                     literal(opener)
@@ -321,11 +325,10 @@ def parse_inline(text):
     spans = []
     for piece in pieces:
         kind = piece[0]
-        if kind == "c":
-            atoms.append(Atom("c", piece[1], frozenset(active), spans[-1] if spans else None))
-        elif kind == "lit":
+        if kind in ("c", "lit"):
+            shape, style = spans[-1] if spans else (None, None)
             for char in piece[1]:
-                atoms.append(Atom("c", char, frozenset(active), spans[-1] if spans else None))
+                atoms.append(Atom("c", char, frozenset(active), shape, style=style))
         elif kind == "t":
             atoms.append(Atom("t", piece[1], frozenset(), None, piece[2]))
         elif kind == "d":
@@ -338,7 +341,7 @@ def parse_inline(text):
                         active.remove(mark)
                         active.reverse()
             elif piece[1] == "span_open":
-                spans.append(piece[2]["cls"])
+                spans.append(piece[2]["format"])
             elif piece[1] == "span_close":
                 if spans:
                     spans.pop()
@@ -604,15 +607,20 @@ def control_item(document, node, shape, labels):
     return Item("hidden", shape, element=node)
 
 
-def items_to_atoms(items, book, base):
+def items_to_atoms(items, book, base, *, exact=False):
     """Visible atoms of a paragraph, and for each atom the index of its Item."""
     atoms, owners = [], []
     for index, item in enumerate(items):
         if item.kind == "char":
-            marks, cls = book.marks(item.shape, base)
+            style = f"s{item.style}" if exact and item.style is not None else None
+            if exact:
+                cls = f"c{item.shape}" if item.shape != base or style else None
+                marks = frozenset()
+            else:
+                marks, cls = book.marks(item.shape, base)
             if item.mark is not None:
                 marks = marks | {HILITE}
-            atoms.append(Atom("c", item.char, frozenset(marks), cls))
+            atoms.append(Atom("c", item.char, frozenset(marks), cls, style=style))
             owners.append(index)
         elif item.kind == "token":
             key = token_key(item.label)
@@ -658,6 +666,8 @@ class ManuscriptWriter:
 
     # -- public
     def write(self):
+        from tr_formatting import markdown_reference
+
         body = []
         sections = self.document.body.findall("SECTION")
         for number, section in enumerate(sections, 1):
@@ -669,38 +679,30 @@ class ManuscriptWriter:
         if self.furniture:
             lines.append(f"{FURNITURE_MARK}(머리말·꼬리말·바탕쪽). 고칠 때만 손대세요 ===== -->")
             lines.extend(self.furniture)
+        lines.append(markdown_reference(self.document, self.book))
+        lines.append("```tr-edit\n[]\n```")
         lines.append(END_MARK)
         return "\n\n".join(lines) + "\n"
 
     def header(self):
         guide = [
             f"{HEAD_MARK} {VERSION}판 · 프로젝트 {self.project_id} · 원본 {self.source_name}",
-            "이 파일은 한글 문서를 Markdown으로 옮긴 원고입니다. 내용을 고쳐 같은 형식의 Markdown으로 돌려주면 TR이 원본 한글 서식 그대로 다시 만듭니다.",
+            "이 파일은 한글 문서를 Markdown으로 옮긴 원고입니다. 같은 형식으로 돌려주면 TR이 원본의 지정된 위치에 변경 사항을 적용합니다.",
             "1. 빈 줄로 나뉜 한 덩어리가 한글 문단 하나입니다. 글은 자유롭게 고치세요.",
             "2. 줄 끝의 {#P0012} 같은 표지는 원본 서식을 찾는 열쇠입니다. 고친 문단에도 그대로 두고, 지우거나 바꾸지 마세요.",
             "3. 새 문단을 넣을 때는 모양이 같아야 할 문단의 표지를 + 로 바꿔 {+P0012}처럼 붙이세요. 표지 없이 쓰면 앞 문단 모양을 따릅니다.",
             "4. 문단을 지우려면 그 문단을 표지째 지우세요. 맨 끝의 「TR 원고 끝」 줄은 꼭 남기세요(없으면 TR은 빠진 문단을 지우지 않고 남깁니다).",
-            "5. 글자 꾸밈: **굵게**, *기울임*, <u>밑줄</u>, ~~취소선~~, ==형광펜==, <sup>위첨자</sup>, <sub>아래첨자</sub>. [글]{.c12} 는 아래 「글자 모양」의 c12 모양입니다. 문자 그대로의 * 는 \\* 로 씁니다.",
+            "5. [글]{.c12 .s8}의 c12는 실제 글자 모양, s8은 한글에서 이름을 붙인 글자 스타일입니다. 기본 글자 모양과 문단 스타일은 아래 「한글 서식 참조」에 있습니다. 문구만 바꿀 때는 대괄호 안을 고치세요. [글]{.s8}은 s8의 기본 글자 모양을 적용합니다. **굵게**, *기울임*, <u>밑줄</u>, ~~취소선~~, ==형광펜==, <sup>위첨자</sup>, <sub>아래첨자</sub>로 꾸밀 수 있습니다. 문자 그대로의 * 는 \\* 로 씁니다.",
             "6. ⟦그림 I0003⟧ 같은 ⟦ ⟧ 표시는 그림·도형·쪽 번호 같은 개체 자리입니다. 옮기거나 지울 수 있고, 지우면 개체도 지워집니다. 새 그림은 ![설명](파일명.png) 한 줄로 쓰고 그림 파일을 TR 창에 함께 놓으세요.",
             "7. | 칸 | 표는 칸 글을 고치고 행을 더하거나 뺄 수 있습니다. 칸 안의 문단은 <br>로 나눕니다. ::: 상자 … ::: 는 테두리 상자(<보기> 등), ::: 표 / :::: 칸 은 큰 틀 표, ::: 글상자 는 글상자입니다. 여는 줄과 닫는 ::: 줄은 그대로 두세요.",
             "8. 쪽이나 단을 나누려면 문단 바로 위에 ⟦쪽 나눔⟧ 또는 ⟦단 나눔⟧ 한 줄을 둡니다.",
             "9. 돌려줄 때는 이 안내를 포함한 원고 전체를 .md 파일(예: 원고_수정.md)로 주세요. 파일을 만들 수 없으면 원고 전체를 ```markdown 코드 블록 하나로 보여 주세요. 고치지 않은 부분도 줄이거나 생략하지 마세요.",
+            "10. 한글에서 이름을 붙인 스타일, 글꼴·크기, 문단 모양, 메모를 바꿀 때는 맨 아래 tr-edit 배열에 필요한 명령만 쓰세요. 사용 가능한 명령과 예시는 「한글 서식 참조」에 있습니다. 참조 정보는 그대로 두세요.",
         ]
         if self.exemplars:
-            guide.append("10. 새로 넣는 문단·상자·표의 모양은 아래 견본 표지로 고를 수 있습니다. 표지 없이 쓰면 바로 앞뒤 문단 모양을 따릅니다.")
+            guide.append("11. 새로 넣는 문단·상자·표의 모양은 아래 견본 표지로 고를 수 있습니다. 표지 없이 쓰면 바로 앞뒤 문단 모양을 따릅니다.")
             guide.extend(line.replace("-->", "->") for line in self.exemplars)
-        return ["\n".join(guide) + "\n-->", "@@CLASSES@@"]
-
-    def finish(self, text):
-        classes = ""
-        if self.used_classes:
-            rows = ["<!-- 글자 모양 (원고의 [글]{.c번호} 표시)"]
-            for cls, _ in sorted(self.used_classes.items(), key=lambda item: int(item[0][1:])):
-                rows.append(f"{cls}: {self.book.describe(cls[1:])}")
-            classes = "\n".join(rows) + "\n-->"
-        if classes:
-            return text.replace("@@CLASSES@@", classes, 1)
-        return text.replace("@@CLASSES@@\n\n", "", 1)
+        return ["\n".join(guide) + "\n-->"]
 
     # -- containers
     def container(self, parent, depth, *, in_furniture=False):
@@ -714,7 +716,7 @@ class ManuscriptWriter:
 
     def paragraph_line(self, paragraph, items):
         base = dominant_shape(paragraph)
-        atoms, _ = items_to_atoms(items, self.book, base)
+        atoms, _ = items_to_atoms(items, self.book, base, exact=True)
         for atom in atoms:
             if atom.cls:
                 self.used_classes[atom.cls] += 1
@@ -834,7 +836,7 @@ class ManuscriptWriter:
         for paragraph in paralist.findall("P"):
             items = paragraph_items(self.document, paragraph, self.labels)
             base = dominant_shape(paragraph)
-            atoms, _ = items_to_atoms(items, self.book, base)
+            atoms, _ = items_to_atoms(items, self.book, base, exact=True)
             for atom in atoms:
                 if atom.cls:
                     self.used_classes[atom.cls] += 1
@@ -902,8 +904,7 @@ def html_table(grid, label):
 
 def export_manuscript(document, project_id="", source_name="", exemplars=None):
     writer = ManuscriptWriter(document, project_id, source_name, exemplars)
-    text = writer.finish(writer.write())
-    return text, writer
+    return writer.write(), writer
 
 
 # ----------------------------------------------------------------- parser
@@ -954,7 +955,7 @@ def parse_manuscript(text):
     text = strip_fences(text.replace("\r\n", "\n").replace("\r", "\n").lstrip("﻿"))
     lines = text.split("\n")
     last_content_line = text.rstrip().count("\n") + 1
-    info = {"complete": False, "project_id": None, "version": None, "furniture_at": None}
+    info = {"complete": False, "project_id": None, "version": None, "furniture_at": None, "format_edits": []}
     root = Node("div", label="문서")
     stack = [root]
     pending = {"page": False, "column": False, "table_anchor": None}
@@ -997,6 +998,7 @@ def parse_manuscript(text):
 
     index = 0
     in_comment = False
+    found_edits = False
     while index < len(lines):
         raw = lines[index]
         stripped = raw.strip()
@@ -1022,6 +1024,21 @@ def parse_manuscript(text):
             if "-->" not in stripped[4:]:
                 in_comment = True
             index += 1
+            continue
+        if stripped in ("```tr-reference", "```tr-edit"):
+            flush()
+            end = next((offset for offset in range(index + 1, len(lines))
+                        if lines[offset].strip() == "```"), None)
+            if end is None:
+                raise ManuscriptError(f"{number}번째 줄: {stripped[3:]} 블록을 ``` 줄로 닫아 주세요.")
+            if stripped == "```tr-edit":
+                from tr_formatting import parse_format_edits
+
+                if found_edits or len(stack) != 1:
+                    raise ManuscriptError(f"{number}번째 줄: tr-edit 블록은 원고 맨 아래에 한 번만 쓰세요.")
+                info["format_edits"] = parse_format_edits("\n".join(lines[index + 1:end]), number)
+                found_edits = True
+            index = end + 1
             continue
         if not stripped:
             flush()

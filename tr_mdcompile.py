@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from tr_md import cell_paragraphs, grid_of, parse_inline, parse_manuscript, plain_text, walk_nodes
-from tr_mdops import marker_class, protected
+from tr_mdops import EXACT_OPERATIONS, marker_class, protected
 
 SKIPPED_DIVS = ("각주", "미주", "머리말", "꼬리말", "바탕쪽")
 CELL = re.compile(r"칸\s*(\d+)\s*,\s*(\d+)")
@@ -35,6 +35,7 @@ class Report:
     deleted: int = 0
     moved: int = 0
     tables: int = 0
+    format_edits: int = 0
     kept_missing: list = field(default_factory=list)
     warnings: list = field(default_factory=list)
     assets: list = field(default_factory=list)
@@ -47,7 +48,7 @@ class Report:
 
     @property
     def empty(self):
-        return not (self.changed or self.added or self.deleted or self.moved or self.tables)
+        return not (self.changed or self.added or self.deleted or self.moved or self.tables or self.format_edits)
 
     def summary(self):
         parts = []
@@ -61,6 +62,8 @@ class Report:
             parts.append(f"{self.moved}개 이동")
         if self.tables:
             parts.append(f"표 {self.tables}개 변경")
+        if self.format_edits:
+            parts.append(f"서식·메모 명령 {self.format_edits}건")
         return ", ".join(parts) if parts else "바뀐 내용 없음"
 
 
@@ -71,7 +74,7 @@ def first_word(label):
 
 def inline_key(text):
     """Comparable form of an inline text: equal keys print the same in Hangul."""
-    return tuple((atom.kind, atom.key, atom.marks, atom.cls) for atom in parse_inline((text or "").strip()))
+    return tuple((atom.kind, atom.key, atom.marks, atom.cls, atom.style) for atom in parse_inline((text or "").strip()))
 
 
 def same_inline(a, b):
@@ -226,8 +229,15 @@ class Compiler:
         self.deletions(pairs)
         deletes = [operation for _, operation in sorted(self.deletes, key=lambda item: item[0])]
         operations = self.ops_text + self.ops_structure + deletes
+        exact = (self.original_info["version"] or 1) >= 2
         for operation in operations:
             operation.pop("_chain", None)
+            if exact and operation["op"] in EXACT_OPERATIONS:
+                operation["exact"] = True
+        format_edits = self.edited_info["format_edits"]
+        if format_edits:
+            operations.extend(format_edits)
+            self.report.format_edits = len(format_edits)
         seen = set()
         self.report.warnings = [w for w in self.report.warnings if not (w in seen or seen.add(w))]
         return operations, self.report
